@@ -26,7 +26,8 @@ use crate::timecode::FrameRate;
 const INT24_MAX: f32 = 8_388_607.0 / 8_388_608.0;
 
 /// Sample format on disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SampleFormat {
     /// 24-bit integer PCM: what most interfaces deliver. Peaks above 0 dBFS
     /// are clipped.
@@ -86,6 +87,11 @@ enum Msg {
 #[derive(Clone, Debug)]
 pub struct TakeInfo {
     pub take: u32,
+    /// Scene, e.g. "12A"; in the file name and the iXML.
+    pub scene: Option<String>,
+    /// For the iXML: the project, and the tape or roll (the date if unset).
+    pub project: Option<String>,
+    pub tape: Option<String>,
     pub sample_rate: u32,
     pub channels: u16,
     pub format: SampleFormat,
@@ -129,24 +135,43 @@ pub struct Recorder {
     stopping_since: Option<Instant>,
 }
 
-/// `<rec_dir>/<YYYY-MM-DD>/T<take>_<YYYYMMDD>_<HHMMSS>.wav`
-pub fn take_path(rec_dir: &Path, take: u32, at: DateTime<Local>) -> PathBuf {
-    rec_dir.join(at.format("%Y-%m-%d").to_string()).join(format!("T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+/// A take's scene (none, or e.g. "12A") and number.
+pub type TakeId = (Option<String>, u32);
+
+/// "12A T003", or "T003" without a scene.
+pub fn take_label(scene: Option<&str>, take: u32) -> String {
+    match scene {
+        Some(s) => format!("{s} T{take:03}"),
+        None => format!("T{take:03}"),
+    }
 }
 
-/// The next take number for today's folder (1 when empty).
-pub fn next_take(rec_dir: &Path, today: DateTime<Local>) -> u32 {
+/// `<rec_dir>/<YYYY-MM-DD>/[<scene>_]T<take>_<YYYYMMDD>_<HHMMSS>.wav`
+pub fn take_path(rec_dir: &Path, scene: Option<&str>, take: u32, at: DateTime<Local>) -> PathBuf {
+    let scene = scene.map_or_else(String::new, |s| format!("{s}_"));
+    rec_dir
+        .join(at.format("%Y-%m-%d").to_string())
+        .join(format!("{scene}T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+}
+
+/// Scene and number of a take, from its file name as [`take_path`] makes it.
+pub fn parse_take_name(name: &str) -> Option<TakeId> {
+    let parts: Vec<&str> = name.strip_suffix(".wav")?.split('_').collect();
+    let (scene, take) = match parts.as_slice() {
+        [take, _, _] => (None, take),
+        [scene, take, _, _] => (Some(scene.to_string()), take),
+        _ => return None,
+    };
+    Some((scene, take.strip_prefix('T')?.parse().ok()?))
+}
+
+/// The takes in today's folder.
+pub fn takes_today(rec_dir: &Path, today: DateTime<Local>) -> Vec<TakeId> {
     let dir = rec_dir.join(today.format("%Y-%m-%d").to_string());
     let Ok(entries) = fs::read_dir(dir) else {
-        return 1;
+        return Vec::new();
     };
-    entries
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().into_string().ok()?;
-            name.strip_prefix('T')?.split('_').next()?.parse::<u32>().ok()
-        })
-        .max()
-        .map_or(1, |n| n + 1)
+    entries.filter_map(|e| parse_take_name(&e.ok()?.file_name().into_string().ok()?)).collect()
 }
 
 impl Recorder {
@@ -159,7 +184,7 @@ impl Recorder {
             let text = format!("cannot record {} channels (1 to {MAX_CHANNELS})", info.channels);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
-        let path = take_path(rec_dir, info.take, info.started);
+        let path = take_path(rec_dir, info.scene.as_deref(), info.take, info.started);
         let (tx, rx) = mpsc::sync_channel(QUEUE_BLOCKS);
         let (report_open, opened) = mpsc::channel();
         let (dir, thread_path) = (rec_dir.to_path_buf(), path.clone());
@@ -485,7 +510,10 @@ fn to_io(e: bwavfile::Error) -> io::Error {
 
 fn bext(info: &TakeInfo) -> Bext {
     Bext {
-        description: format!("Wildtrack take {}, timecode: {}", info.take, info.stamped_by),
+        description: match &info.scene {
+            Some(scene) => format!("Scene {scene} take {}, timecode: {}", info.take, info.stamped_by),
+            None => format!("Take {}, timecode: {}", info.take, info.stamped_by),
+        },
         originator: "Wildtrack".into(),
         originator_reference: format!("WT{}{:03}", info.started.format("%Y%m%d%H%M%S"), info.take),
         origination_date: info.started.format("%Y-%m-%d").to_string(),
@@ -550,7 +578,7 @@ fn ixml(info: &TakeInfo) -> String {
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             "<BWFXML><IXML_VERSION>1.61</IXML_VERSION>",
-            "<PROJECT>Wildtrack</PROJECT><TAPE>{tape}</TAPE><TAKE>{take}</TAKE>",
+            "{project}{scene}<TAPE>{tape}</TAPE><TAKE>{take}</TAKE>",
             "<NOTE>Timecode: {note}</NOTE>",
             "<SPEED>{rate}",
             "<FILE_SAMPLE_RATE>{sr}</FILE_SAMPLE_RATE><AUDIO_BIT_DEPTH>{bits}</AUDIO_BIT_DEPTH>",
@@ -559,7 +587,9 @@ fn ixml(info: &TakeInfo) -> String {
             "<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>{lo}</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO></SPEED>",
             "<TRACK_LIST><TRACK_COUNT>{count}</TRACK_COUNT>{tracks}</TRACK_LIST></BWFXML>"
         ),
-        tape = info.started.format("%Y%m%d"),
+        project = info.project.as_ref().map_or_else(String::new, |p| format!("<PROJECT>{}</PROJECT>", escape(p))),
+        scene = info.scene.as_ref().map_or_else(String::new, |s| format!("<SCENE>{}</SCENE>", escape(s))),
+        tape = info.tape.as_ref().map_or_else(|| info.started.format("%Y%m%d").to_string(), |t| escape(t)),
         take = info.take,
         note = escape(&info.stamped_by),
         rate = rate,
@@ -621,6 +651,9 @@ mod tests {
     fn info(take: u32) -> TakeInfo {
         TakeInfo {
             take,
+            scene: None,
+            project: None,
+            tape: None,
             sample_rate: 48_000,
             channels: 2,
             format: SampleFormat::Int24,
@@ -637,14 +670,21 @@ mod tests {
         let dir = temp_dir("names");
         let at = info(7).started;
         assert_eq!(
-            take_path(&dir, 7, at).strip_prefix(&dir).unwrap(),
+            take_path(&dir, None, 7, at).strip_prefix(&dir).unwrap(),
             Path::new("2026-12-23/T007_20261223_100712.wav")
         );
-        assert_eq!(next_take(&dir, at), 1);
+        assert_eq!(
+            take_path(&dir, Some("12A"), 7, at).strip_prefix(&dir).unwrap(),
+            Path::new("2026-12-23/12A_T007_20261223_100712.wav")
+        );
+        assert!(takes_today(&dir, at).is_empty());
         fs::create_dir_all(dir.join("2026-12-23")).unwrap();
         fs::write(dir.join("2026-12-23/T004_20261223_090000.wav"), b"").unwrap();
+        fs::write(dir.join("2026-12-23/T1_T002_20261223_090000.wav"), b"").unwrap();
         fs::write(dir.join("2026-12-23/notes.txt"), b"").unwrap();
-        assert_eq!(next_take(&dir, at), 5);
+        let mut takes = takes_today(&dir, at);
+        takes.sort();
+        assert_eq!(takes, vec![(None, 4), (Some("T1".into()), 2)], "a scene that starts with T is still a scene");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -841,6 +881,23 @@ mod tests {
             assert!(m.len() > 0x4000, "a finished, valid file");
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_slate_goes_into_the_ixml() {
+        let plain = ixml(&info(3));
+        assert!(!plain.contains("<PROJECT>") && !plain.contains("<SCENE>"));
+        assert!(plain.contains("<TAPE>20261223</TAPE><TAKE>3</TAKE>"));
+        let take = TakeInfo {
+            scene: Some("12A".into()),
+            project: Some("Bos & Hei".into()),
+            tape: Some("R2".into()),
+            ..info(3)
+        };
+        let xml = ixml(&take);
+        assert!(xml.contains("<PROJECT>Bos &amp; Hei</PROJECT><SCENE>12A</SCENE><TAPE>R2</TAPE><TAKE>3</TAKE>"));
+        assert!(bext(&take).description.starts_with("Scene 12A take 3"));
+        assert_eq!(take_label(Some("12A"), 3), "12A T003");
     }
 
     #[test]

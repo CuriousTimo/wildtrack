@@ -23,7 +23,8 @@ use crate::capture::{self, Capture, CaptureConfig};
 use crate::dji::{self, DjiControl, DjiEvent};
 use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
-use crate::recorder::{self, Recorder, SampleFormat, TakeInfo};
+use crate::recorder::{self, Recorder, SampleFormat, TakeId, TakeInfo, take_label};
+use crate::settings::{self, ProjectRate, Settings};
 use crate::state::{
     BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, EndWhy, Level, MicInStatus, Recording, Reply,
     Snapshot, Source, TakeEnd, TcLock, TcSource, TxStatus,
@@ -50,19 +51,12 @@ type DjiUpdate = (Vec<DjiEvent>, Vec<(String, dji_device::DeviceStatus)>);
 
 #[derive(Clone, Debug)]
 pub struct LiveConfig {
-    /// Main audio input (the DJI receiver).
-    pub audio: CaptureConfig,
-    /// Separate input carrying LTC (the RK809 mic in); `None` to take LTC
-    /// from `ltc_channel` of the main input.
-    pub ltc_device: Option<String>,
-    /// One-based LTC channel; `None` disables LTC.
-    pub ltc_channel: Option<u8>,
-    /// Where takes are written (`<dir>/<date>/T001_….wav`). Every take
-    /// goes to all of them at once; one failing does not stop the others.
-    pub rec_dirs: Vec<PathBuf>,
-    pub format: SampleFormat,
-    /// BLE timecode; `None` disables it.
-    pub ble: Option<BleConfig>,
+    /// Inputs, timecode and destinations. Takes are written to every
+    /// recording folder at once (`<dir>/<date>/T001_….wav`); one failing
+    /// does not stop the others.
+    pub settings: Settings,
+    /// Where changed settings are written; `None` keeps them for this run.
+    pub save_to: Option<PathBuf>,
     /// Shown as the first events (what happened before the recorder started).
     pub notes: Vec<(Level, String)>,
 }
@@ -131,20 +125,27 @@ pub struct Live {
     resume_blocked: bool,
     last_toggle: Option<Instant>,
     /// The last take started in this run.
-    last_take: Option<(NaiveDate, u32)>,
+    last_take: Option<(NaiveDate, TakeId)>,
+    /// The next take's number as set by hand; counted when `None`.
+    take_override: Option<u32>,
     /// One per `--rec-dir`.
     dests: Vec<Dest>,
     /// Destinations whose failure has been reported.
     dest_bad: Vec<bool>,
+    settings: Settings,
+    save_to: Option<PathBuf>,
+    /// The frame rate the project runs at (`settings.fps`).
+    project: ProjectRate,
+    /// Names of the audio inputs, while a look for them runs.
+    inputs_rx: Option<mpsc::Receiver<(Vec<String>, Vec<String>)>>,
+    /// Channels of the main input (from 0) that are shown and recorded.
+    picked: Vec<usize>,
+    /// Those channels of a block, when not all are picked.
+    scratch: Vec<f32>,
 }
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
-        let ltc_slot = cfg.ltc_device.as_ref().map(|dev| {
-            Slot::new("LTC input", CaptureConfig { device: Some(dev.clone()), channels: None, ..cfg.audio.clone() })
-        });
-        let ltc = cfg.ltc_channel.map(|channel| LtcState::new(channel, cfg.ltc_device.is_none()));
-
         let (tx, dji_rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("dji".into())
@@ -164,38 +165,20 @@ impl Live {
         for (level, text) in cfg.notes {
             snap.push_event(level, text);
         }
-        if ltc.is_none() {
-            snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
-        }
-        if cfg.ble.is_none() {
-            snap.push_event(Level::Info, "BLE timecode disabled (use --ble)");
-        }
-        snap.rec_format = cfg.format.label();
-        snap.rec_dir = match cfg.rec_dirs.as_slice() {
-            [one] => one.display().to_string(),
-            dirs => format!("{} destinations", dirs.len()),
-        };
-        // The drives' first reports carry the take numbers already on them.
-        let mut dests: Vec<Dest> = cfg.rec_dirs.iter().cloned().map(Dest::watch).collect();
-        let deadline = Instant::now() + FIRST_REPORT_WITHIN;
-        dests.iter_mut().for_each(|d| d.wait_first(deadline));
-        if cfg.rec_dirs.is_empty() {
-            snap.push_event(Level::Error, "No recording destination (use --rec-dir)");
-        }
-
-        Self {
+        let settings = cfg.settings;
+        let mut live = Self {
             snap,
-            audio: Slot::new("Audio input", cfg.audio),
-            ltc_slot,
-            meters: (0..2).map(|_| Meter::default()).collect(),
+            audio: Slot::new("Audio input", settings.audio()),
+            ltc_slot: None,
+            meters: Vec::new(),
             ltc_meter: Meter::default(),
-            ltc,
-            ble: cfg.ble.map(BleState::new),
+            ltc: None,
+            ble: None,
             dji_rx,
             last_tick: Instant::now(),
-            dest_bad: vec![false; dests.len()],
-            dests,
-            format: cfg.format,
+            dest_bad: Vec::new(),
+            dests: Vec::new(),
+            format: settings.format,
             take: None,
             closing: Vec::new(),
             resume: false,
@@ -203,7 +186,155 @@ impl Live {
             resume_blocked: false,
             last_toggle: None,
             last_take: None,
+            take_override: None,
+            project: settings.rate().unwrap_or(ProjectRate { rate: FrameRate::FPS_25, drop_frame: false }),
+            settings,
+            save_to: cfg.save_to,
+            inputs_rx: None,
+            picked: vec![0, 1],
+            scratch: Vec::new(),
+        };
+        live.open_inputs();
+        live.open_ble();
+        live.open_dests();
+        live.snap.settings = Some(live.settings.clone());
+        live.list_inputs();
+        live
+    }
+
+    /// (Re)opens the audio input and the LTC from the settings. A stream
+    /// opens at the next tick, after the old one has been closed.
+    fn open_inputs(&mut self) {
+        let s = &self.settings;
+        self.audio = Slot::new("Audio input", s.audio());
+        self.ltc_slot = s.ltc_device.as_ref().map(|dev| {
+            Slot::new("LTC input", CaptureConfig { device: Some(dev.clone()), channels: None, ..s.audio() })
+        });
+        self.ltc = s.ltc_channel().map(|channel| LtcState::new(channel, s.ltc_device.is_none()));
+        self.picked = s.picked(2);
+        self.meters = self.picked.iter().map(|_| Meter::default()).collect();
+        self.ltc_meter = Meter::default();
+        self.snap.ltc = empty_snapshot().ltc;
+        self.snap.ltc.device = s.ltc_source();
+        self.snap.fps_mismatch = None;
+        if self.ltc.is_none() {
+            self.snap.push_event(Level::Info, "LTC disabled (no LTC channel set)");
         }
+    }
+
+    /// (Re)starts the BLE timecode from the settings.
+    fn open_ble(&mut self) {
+        // The old connection ends first: its thread stops when this is dropped.
+        self.ble = None;
+        self.ble = self.settings.ble_config().map(BleState::new);
+        self.snap.ble = empty_snapshot().ble;
+        self.snap.ble_link = BleLink::new(false, None);
+        if self.ble.is_none() {
+            self.snap.push_event(Level::Info, "BLE timecode disabled");
+        }
+    }
+
+    /// (Re)opens the recording destinations from the settings.
+    fn open_dests(&mut self) {
+        let dirs = &self.settings.rec_dirs;
+        self.format = self.settings.format;
+        self.snap.rec_format = self.format.label();
+        self.snap.rec_dir = match dirs.as_slice() {
+            [one] => one.display().to_string(),
+            dirs => format!("{} destinations", dirs.len()),
+        };
+        // The drives' first reports carry the take numbers already on them.
+        let mut dests: Vec<Dest> = dirs.iter().cloned().map(Dest::watch).collect();
+        let deadline = Instant::now() + FIRST_REPORT_WITHIN;
+        dests.iter_mut().for_each(|d| d.wait_first(deadline));
+        if dirs.is_empty() {
+            self.snap.push_event(Level::Error, "No recording destination");
+        }
+        self.dest_bad = vec![false; dests.len()];
+        self.dests = dests;
+    }
+
+    /// Looks for audio inputs on a thread of its own: it may take a while.
+    fn list_inputs(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("devices".into()).spawn(move || {
+            let _ = tx.send((capture::input_names(), capture::output_names()));
+        });
+        self.inputs_rx = spawned.is_ok().then_some(rx);
+    }
+
+    /// Applies new settings: only what changed is reopened.
+    fn configure(&mut self, new: Settings) -> Reply {
+        if self.take.is_some() || self.resume {
+            return Err("Stop recording first.".into());
+        }
+        if !self.closing.is_empty() {
+            return Err("The last take is still being written. Try again in a moment.".into());
+        }
+        let new = new.tidy();
+        new.check_from_screen()?;
+        if new == self.settings {
+            return Ok(Some("No change".into()));
+        }
+        let old = std::mem::replace(&mut self.settings, new);
+        let s = &self.settings;
+        let mut changed = Vec::new();
+        let inputs = (&s.audio_device, &s.ltc_device, s.ltc_channel, s.buffer)
+            != (&old.audio_device, &old.ltc_device, old.ltc_channel, old.buffer);
+        let ble_link = (s.ble, &s.ble_device) != (old.ble, &old.ble_device);
+        let ble_clock = (&s.ble_layout, &s.fps) != (&old.ble_layout, &old.fps);
+        let fps = s.fps != old.fps;
+        let dests = (&s.rec_dirs, s.format) != (&old.rec_dirs, old.format);
+        let channels = s.channels != old.channels && !inputs;
+        let labels = s.labels != old.labels;
+        let slate = (&s.scene, &s.project, &s.tape) != (&old.scene, &old.project, &old.tape);
+        if s.scene != old.scene {
+            self.take_override = None;
+        }
+        if fps {
+            self.project = self.settings.rate()?;
+            changed.push(format!("{} fps", self.project.label()));
+        }
+        if inputs {
+            changed.push("audio input".to_string());
+            self.open_inputs();
+        }
+        if channels {
+            changed.push("channels".to_string());
+            let count = self.audio.cap.as_ref().map_or(2, |c| usize::from(c.channels));
+            self.picked = self.settings.picked(count);
+            self.meters = self.picked.iter().map(|_| Meter::default()).collect();
+        }
+        if ble_link {
+            changed.push("BLE".to_string());
+            self.open_ble();
+        } else if ble_clock && let (Some(b), Some(cfg)) = (self.ble.as_mut(), self.settings.ble_config()) {
+            // Same connection, new clock: it jams again at the next packet.
+            b.set_layout(cfg.layout, self.snap.ble_link.connected);
+        }
+        if dests {
+            changed.push("recording".to_string());
+            self.open_dests();
+        }
+        if slate {
+            changed.push("scene/project/tape".to_string());
+        }
+        if labels {
+            changed.push("descriptions".to_string());
+            self.snap.ltc.device = self.settings.ltc_source();
+        }
+        self.snap.settings = Some(self.settings.clone());
+        let what = match changed.is_empty() {
+            true => "BLE layout".to_string(),
+            false => changed.join(", "),
+        };
+        self.snap.push_event(Level::Info, format!("Settings changed: {what}"));
+        if let Some(path) = &self.save_to
+            && let Err(e) = self.settings.save(path)
+        {
+            self.snap.push_event(Level::Warn, format!("Settings not saved ({}: {e})", path.display()));
+        }
+        Ok(Some(format!("Applied: {what}")))
     }
 
     fn tick(&mut self) {
@@ -224,8 +355,12 @@ impl Live {
             resume,
             resume_blocked,
             last_take,
+            take_override,
             dests,
             dest_bad,
+            settings,
+            picked,
+            scratch,
             ..
         } = self;
 
@@ -247,7 +382,8 @@ impl Live {
 
         // (Re)open streams; reset what depends on their format.
         if let Some((rate, ch)) = audio.service(now, snap) {
-            *meters = (0..ch).map(|_| Meter::default()).collect();
+            *picked = settings.picked(ch);
+            *meters = picked.iter().map(|_| Meter::default()).collect();
             if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
                 l.reset(rate, ch, snap);
             }
@@ -275,19 +411,30 @@ impl Live {
         // silence of the same length, so what follows keeps its place in time.
         audio.drain(|chunk, ch| match chunk {
             Chunk::Audio(part) => {
+                let kept = match picked.len() == ch {
+                    true => part,
+                    false => {
+                        scratch.clear();
+                        for frame in part.chunks_exact(ch) {
+                            scratch.extend(picked.iter().map(|&i| frame[i]));
+                        }
+                        &scratch[..]
+                    }
+                };
                 if let Some(t) = take.as_mut() {
-                    t.writers.iter_mut().for_each(|w| w.rec.write(part));
+                    t.writers.iter_mut().for_each(|w| w.rec.write(kept));
                 }
-                for (i, &s) in part.iter().enumerate() {
-                    meters[i % ch].add(s);
+                for (i, &s) in kept.iter().enumerate() {
+                    meters[i % picked.len()].add(s);
                 }
                 if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
                     l.feed(part, snap);
                 }
             }
             Chunk::Lost(samples) => {
+                let kept = samples / ch as u64 * picked.len() as u64;
                 if let Some(t) = take.as_mut() {
-                    t.writers.iter_mut().for_each(|w| w.rec.silence(samples));
+                    t.writers.iter_mut().for_each(|w| w.rec.silence(kept));
                 }
                 if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
                     l.lost(samples, snap);
@@ -420,18 +567,17 @@ impl Live {
         let readings: Vec<Reading> = meters.iter_mut().map(|m| m.finish(dt)).collect();
         snap.channels = readings
             .into_iter()
-            .enumerate()
-            .map(|(i, r)| {
+            .zip(picked.iter())
+            .map(|(r, &i)| {
                 let tx = snap.dji.tx.get(i).filter(|t| snap.dji.connected && t.link);
-                let name = match tx {
-                    Some(t) => format!("CH{} {}", i + 1, t.name),
-                    None => format!("CH{}", i + 1),
-                };
-                row(name, r)
+                let name = channel_name(settings, audio.cap.as_ref(), i);
+                row(tx.map_or(name.clone(), |t| format!("{name} {}", t.name)), r)
             })
             .collect();
-        if ltc_slot.is_some() {
-            snap.channels.push(row("LTC in".into(), ltc_meter.finish(dt)));
+        if let Some(slot) = ltc_slot.as_ref() {
+            let label = slot.cap.as_ref().and_then(|c| settings.labels.inputs.get(&c.device_name));
+            let name = label.cloned().unwrap_or_else(|| "LTC in".into());
+            snap.channels.push(ChannelMeter { ltc: true, ..row(name, ltc_meter.finish(dt)) });
         }
 
         // Timecode sources. The LTC position belongs to the moment its last
@@ -459,6 +605,27 @@ impl Live {
                 snap.ble.drop_frame = clock.drop_frame();
             }
         }
+        // LTC at another rate than the project's is pointed out. A rate
+        // that is only assumed (24 or 23.976?) counts by its whole frames.
+        snap.fps_mismatch = match &*ltc {
+            Some(l) if snap.ltc.lock == TcLock::Locked => {
+                let seen = ProjectRate { rate: snap.ltc.rate, drop_frame: l.rate().1 };
+                let differs = match snap.ltc.rate_assumed {
+                    true => seen.rate.nominal() != self.project.rate.nominal(),
+                    false => seen != self.project,
+                };
+                differs.then(|| seen.key())
+            }
+            _ => None,
+        };
+        if let Some(rx) = &self.inputs_rx
+            && let Ok((inputs, outputs)) = rx.try_recv()
+        {
+            snap.audio_inputs = inputs;
+            snap.audio_outputs = outputs;
+            self.inputs_rx = None;
+        }
+
         // Only between two live sources; a freewheeling one says nothing about sync.
         snap.ltc_ble_offset_ms = if snap.ltc.lock == TcLock::Locked && snap.ble.lock == TcLock::Locked {
             let a = ltc.as_ref().and_then(|l| l.frames_at(now)).map(|(f, rate, _)| f / rate.fps());
@@ -468,8 +635,8 @@ impl Live {
             None
         };
 
-        let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
-        let bytes_per_sec = u64::from(rate) * u64::from(ch) * self.format.bytes();
+        let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, picked.len()));
+        let bytes_per_sec = u64::from(rate) * ch as u64 * self.format.bytes();
         snap.destinations = dests
             .iter()
             .enumerate()
@@ -504,23 +671,32 @@ impl Live {
             .filter_map(|d| d.free_secs)
             .min();
         if take.is_none() {
-            snap.next_take = storage::next_take(dests, *last_take, Local::now().date_naive(), now);
+            let (next, set) = next_take(dests, last_take.as_ref(), take_override, settings.scene.as_deref(), now);
+            (snap.next_take, snap.take_set) = (next, set);
         }
 
         let (mic_slot, mic_open) = match ltc_slot.as_ref() {
             Some(s) => (s, s.cap.is_some()),
             None => (&*audio, audio.cap.is_some()),
         };
+        let receiving = |slot: &Slot| {
+            slot.cap
+                .as_ref()
+                .and_then(Capture::last_block)
+                .is_some_and(|at| now.saturating_duration_since(at) < STALL_AFTER)
+        };
         snap.mic_in = MicInStatus {
             device: mic_slot.cap.as_ref().map_or_else(|| "not open".into(), |c| c.device_name.clone()),
             sample_rate: mic_slot.cap.as_ref().map_or(0, |c| c.sample_rate),
             open: mic_open,
+            receiving: receiving(mic_slot),
         };
 
         snap.audio_in = MicInStatus {
             device: audio.cap.as_ref().map_or_else(|| "not open".into(), |c| c.device_name.clone()),
             sample_rate: audio.cap.as_ref().map_or(0, |c| c.sample_rate),
             open: audio.cap.is_some(),
+            receiving: receiving(audio),
         };
 
         // Resume once the input delivers audio again (an open stream is not
@@ -551,7 +727,7 @@ impl Live {
             self.snap.push_event(Level::Warn, "REC: no audio input open");
             return Err("No audio input is open.".into());
         };
-        let (sample_rate, channels) = (cap.sample_rate, cap.channels);
+        let (sample_rate, channels) = (cap.sample_rate, self.picked.len() as u16);
         // The take's first sample is the one after the last sample drained,
         // so everything is stamped for the moment that one arrived.
         let now = Instant::now();
@@ -561,7 +737,8 @@ impl Live {
         };
         let since = chrono::Duration::from_std(now.saturating_duration_since(t0)).unwrap_or_default();
         let started = Local::now() - since;
-        let take = storage::next_take(&self.dests, self.last_take, started.date_naive(), now);
+        let scene = self.settings.scene.clone();
+        let (take, _) = next_take(&self.dests, self.last_take.as_ref(), &mut self.take_override, scene.as_deref(), now);
 
         // Stamp in the order of the UI's master: a locked source (LTC first),
         // then a freewheeling one, else the system clock.
@@ -625,16 +802,30 @@ impl Live {
             self.snap.push_event(level, text);
         }
         let dji = &self.snap.dji;
-        let track_names = (0..usize::from(channels))
-            .map(|i| match dji.tx.get(i).filter(|t| dji.connected && t.link) {
+        let track_names = self
+            .picked
+            .iter()
+            .map(|&i| match dji.tx.get(i).filter(|t| dji.connected && t.link) {
                 Some(t) => t.name.clone(),
-                None => format!("CH{}", i + 1),
+                None => channel_name(&self.settings, self.audio.cap.as_ref(), i),
             })
             .collect();
 
         let format = self.format;
-        let info =
-            TakeInfo { take, sample_rate, channels, format, time_reference, rate, stamped_by, track_names, started };
+        let info = TakeInfo {
+            take,
+            scene: scene.clone(),
+            project: self.settings.project.clone(),
+            tape: self.settings.tape.clone(),
+            sample_rate,
+            channels,
+            format,
+            time_reference,
+            rate,
+            stamped_by,
+            track_names,
+            started,
+        };
         // Every destination opens its file on its own thread and takes the
         // audio from the first sample on: a slow card holds up neither the
         // others nor this thread. A file that cannot be opened shows up as a
@@ -675,16 +866,56 @@ impl Live {
         self.snap.push_event(
             Level::Info,
             format!(
-                "REC T{take:03} {} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations",
+                "REC {} {} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations",
+                take_label(scene.as_deref(), take),
                 format.label()
             ),
         );
         self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
         self.snap.last_end = None;
         self.snap.next_take = take;
-        self.last_take = Some((started.date_naive(), take));
+        self.last_take = Some((started.date_naive(), (scene, take)));
+        self.take_override = None;
         self.take = Some(Take { writers, failed, skipped, losses_before: self.audio.losses, next_drop_report: now });
         Ok(None)
+    }
+
+    /// Scene and number of the next take.
+    fn set_slate(&mut self, scene: Option<String>, take: Option<u32>) -> Reply {
+        if self.take.is_some() || self.resume {
+            return Err("Stop recording first.".into());
+        }
+        let scene = scene.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(s) = &scene {
+            settings::check_scene(s)?;
+        }
+        let now = Instant::now();
+        let today = Local::now().date_naive();
+        if take == Some(0) {
+            return Err("Takes count from 1.".into());
+        }
+        if let Some(n) = take
+            && storage::taken(&self.dests, self.last_take.as_ref(), today, now, scene.as_deref(), n)
+        {
+            return Err(format!("{} was recorded today already.", take_label(scene.as_deref(), n)));
+        }
+        if scene != self.settings.scene {
+            self.settings.scene = scene.clone();
+            self.snap.settings = Some(self.settings.clone());
+            if let Some(path) = &self.save_to
+                && let Err(e) = self.settings.save(path)
+            {
+                self.snap.push_event(Level::Warn, format!("Settings not saved ({}: {e})", path.display()));
+            }
+        }
+        self.take_override = take;
+        let (next, set) =
+            next_take(&self.dests, self.last_take.as_ref(), &mut self.take_override, scene.as_deref(), now);
+        (self.snap.next_take, self.snap.take_set) = (next, set);
+        let text =
+            format!("Next take: {}{}", take_label(scene.as_deref(), next), if set { " (set by hand)" } else { "" });
+        self.snap.push_event(Level::Info, text.clone());
+        Ok(Some(text))
     }
 
     fn stop(&mut self, t: Take) {
@@ -798,14 +1029,58 @@ impl Source for Live {
                 self.snap.push_event(Level::Info, format!("MARK at {at}"));
                 return Ok(Some(at));
             }
+            Command::Configure(settings) => return self.configure(*settings),
+            Command::UseLtcFps => {
+                let Some(fps) = self.snap.fps_mismatch.clone() else {
+                    return Err("The LTC already runs at the project frame rate.".into());
+                };
+                return self.configure(Settings { fps, ..self.settings.clone() });
+            }
+            Command::ListDevices => self.list_inputs(),
+            Command::SetSlate { scene, take } => return self.set_slate(scene, take),
             Command::SimulateFault(_) => {}
         }
         Ok(None)
     }
 }
 
+/// The next take's number, and whether it was set by hand: the one set, as
+/// long as no such take exists (else it is dropped), or the next free one.
+fn next_take(
+    dests: &[Dest],
+    last: Option<&(NaiveDate, TakeId)>,
+    set: &mut Option<u32>,
+    scene: Option<&str>,
+    now: Instant,
+) -> (u32, bool) {
+    let today = Local::now().date_naive();
+    *set = set.filter(|&n| !storage::taken(dests, last, today, now, scene, n));
+    match *set {
+        Some(n) => (n, true),
+        None => (storage::next_take(dests, last, today, now, scene), false),
+    }
+}
+
+/// A channel of the audio input, for people: the port's description ("USB
+/// mic"), with the channel number if it has more than one ("USB mic 2");
+/// "CH2" without a description.
+fn channel_name(settings: &Settings, cap: Option<&Capture>, i: usize) -> String {
+    match cap.and_then(|c| settings.labels.inputs.get(&c.device_name).map(|l| (l, c.channels))) {
+        Some((label, 1)) => label.clone(),
+        Some((label, _)) => format!("{label} {}", i + 1),
+        None => format!("CH{}", i + 1),
+    }
+}
+
 fn row(name: String, r: Reading) -> ChannelMeter {
-    ChannelMeter { name, rms_db: r.rms_db, peak_db: r.peak_db, peak_hold_db: r.peak_hold_db, clipped: r.clipped }
+    ChannelMeter {
+        name,
+        rms_db: r.rms_db,
+        peak_db: r.peak_db,
+        peak_hold_db: r.peak_hold_db,
+        clipped: r.clipped,
+        ltc: false,
+    }
 }
 
 fn disconnected_dji() -> DjiStatus {
@@ -833,22 +1108,28 @@ fn empty_snapshot() -> Snapshot {
         recording: None,
         rec_waiting: false,
         next_take: 1,
+        take_set: false,
         storage_left_secs: None,
         rec_dir: String::new(),
         rec_format: "24-bit",
         channels: Vec::new(),
-        ltc: tc("LTC", "Deity TC-1"),
-        ble: tc("BLE", "UltraSync BLUE"),
+        ltc: tc("LTC", String::new()),
+        ble: tc("BLE", String::new()),
         ltc_ble_offset_ms: None,
         dji: disconnected_dji(),
-        mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
-        audio_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
+        mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false, receiving: false },
+        audio_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false, receiving: false },
         ble_link: BleLink::new(false, None),
         destinations: Vec::new(),
         last_end: None,
         events: Default::default(),
         events_total: 0,
         demo: false,
+        settings: None,
+        audio_inputs: Vec::new(),
+        audio_outputs: Vec::new(),
+        ble_seen: Vec::new(),
+        fps_mismatch: None,
         stalled: false,
     }
 }
@@ -1221,10 +1502,20 @@ impl BleState {
         Self { rx, clock: layout.as_ref().map(BleClock::new), layout, packets: 0, undecodable: 0 }
     }
 
+    fn set_layout(&mut self, layout: Option<Layout>, connected: bool) {
+        self.clock = layout.as_ref().map(BleClock::new);
+        if let Some(c) = self.clock.as_mut() {
+            c.set_connected(connected);
+        }
+        self.layout = layout;
+    }
+
     fn drain(&mut self, snap: &mut Snapshot) {
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 BleUpdate::Event(level, text) => snap.push_event(level, text),
+                BleUpdate::Seen(names) => snap.ble_seen = names,
+                BleUpdate::Device(name) => snap.ble.device = name,
                 BleUpdate::Link { connected, rssi_dbm } => {
                     snap.ble_link.connected = connected;
                     snap.ble_link.rssi_dbm = rssi_dbm;
@@ -1411,15 +1702,13 @@ mod tests {
     fn records_a_live_take_without_a_ui() {
         let dir = std::env::temp_dir().join(format!("wildtrack-live-{}", std::process::id()));
         let config = LiveConfig {
-            audio: crate::capture::CaptureConfig {
-                device: std::env::var("WILDTRACK_AUDIO").ok(),
-                ..Default::default()
+            settings: Settings {
+                audio_device: std::env::var("WILDTRACK_AUDIO").ok(),
+                rec_dirs: vec![dir.join("a"), dir.join("b")],
+                format: SampleFormat::Float32,
+                ..Settings::default()
             },
-            ltc_device: None,
-            ltc_channel: None,
-            rec_dirs: vec![dir.join("a"), dir.join("b")],
-            format: SampleFormat::Float32,
-            ble: None,
+            save_to: None,
             notes: Vec::new(),
         };
         let mut engine = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot(), None).unwrap();

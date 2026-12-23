@@ -17,7 +17,7 @@ Everything else is detail for when something is wrong. This gives four rules:
 - **One page, no tabs or menus.** The three answers are on the first screen. Details are below on a phone, beside it on a laptop.
 - **Starting is one tap, stopping is a one-second hold.** A missed start loses the moment and an unwanted start costs disk space, but an accidental stop loses the take.
 - **Old data never looks live.** Without fresh data the timecode turns to dashes and the meters go blank.
-- **Shape and words first, colour second.** Sun washes colour out, and not everyone sees it.
+- **Shape and words first, colour second.** Sunlight washes colour out, and not everyone sees it.
 
 ## 2. Layout
 
@@ -25,7 +25,7 @@ Everything else is detail for when something is wrong. This gives four rules:
 
 | Block | Content | Notes |
 |---|---|---|
-| Top line | Name, link state with round-trip time, Sun/Night switch | |
+| Top line | Name, link state with round-trip time, Light/Dark switch | |
 | State | `STANDBY`, next take / `REC`, take, elapsed time | Stays at the top while scrolling |
 | Alerts | Only when something is wrong | Pushes the content below it down; the controls do not move |
 | Timecode | Master timecode, full width; source, fps, lock | Digits about 75 px high on a 390 px wide phone |
@@ -47,9 +47,9 @@ Everything else is detail for when something is wrong. This gives four rules:
 | Fine | No colour at all |
 | Not known | Hatching and dashed outlines |
 
-- **Sun** is black on white with thicker lines. **Night** is light on true black. The page follows the device setting until the user switches.
+- **Light mode** is black on white with thicker lines. **Dark mode** is light on true black. The page follows the device setting until the user switches.
 - The timecode uses its own tall, narrow digits, drawn in the page, so eleven characters fill a phone's width.
-- Channel levels have no green/yellow/red zones. A hatched area marks −6 dBFS and up, and the peak-hold marker gets wider and yellow there.
+- Channel levels use the usual zones: green up to −12 dBFS, yellow up to −6, red above. The colours are not the only cue: a hatched area also marks −6 dBFS and up, and the peak-hold marker gets wider and yellow there.
 - All assets are inside the binary. The page loads nothing from the internet.
 
 ## 4. States and errors

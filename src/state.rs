@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use chrono::NaiveTime;
 
+use crate::settings::Settings;
 use crate::timecode::{FrameRate, Timecode};
 
 pub const MAX_EVENTS: usize = 200;
@@ -20,6 +21,8 @@ pub struct Snapshot {
     /// take when the input is back.
     pub rec_waiting: bool,
     pub next_take: u32,
+    /// `next_take` was set by hand, not counted.
+    pub take_set: bool,
     /// Remaining recording time on the target storage, when known.
     pub storage_left_secs: Option<u64>,
     pub rec_dir: String,
@@ -43,6 +46,17 @@ pub struct Snapshot {
     /// Events pushed so far, including those no longer in `events`.
     pub events_total: u64,
     pub demo: bool,
+    /// The settings in effect; `None` where they cannot be changed.
+    pub settings: Option<Settings>,
+    /// Audio inputs found at the last look, by name.
+    pub audio_inputs: Vec<String>,
+    /// Audio outputs found at the last look, by name.
+    pub audio_outputs: Vec<String>,
+    /// BLE devices seen at the last scan, by name.
+    pub ble_seen: Vec<String>,
+    /// The LTC frame rate, as a settings key ("29.97"), while it differs
+    /// from the project's.
+    pub fps_mismatch: Option<String>,
     /// The recorder has not reported for a while: everything here is old.
     /// Set by the engine's handle, never by the recorder itself.
     pub stalled: bool,
@@ -84,6 +98,8 @@ pub struct ChannelMeter {
     pub peak_hold_db: f32,
     /// Latched clip indicator.
     pub clipped: bool,
+    /// The LTC input's row, not a channel that is recorded.
+    pub ltc: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,8 +123,9 @@ impl TcLock {
 pub struct TcSource {
     /// Short name: "LTC" or "BLE".
     pub name: &'static str,
-    /// Device behind it: "Deity TC-1", "UltraSync BLUE".
-    pub device: &'static str,
+    /// What it comes from: the port's description or name for LTC, the
+    /// connected device's name for BLE.
+    pub device: String,
     pub lock: TcLock,
     pub timecode: Option<Timecode>,
     pub rate: FrameRate,
@@ -145,6 +162,8 @@ pub struct MicInStatus {
     pub device: String,
     pub sample_rate: u32,
     pub open: bool,
+    /// Audio came in during the last second: the stream is open and runs.
+    pub receiving: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +247,7 @@ impl Snapshot {
 }
 
 /// User actions the UI forwards to the backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// One key for both, as on the terminal. With several screens it is
     /// unsafe: two people pressing stop together would stop and start again.
@@ -240,6 +259,19 @@ pub enum Command {
         take: u32,
     },
     Mark,
+    /// New settings; refused while a take runs.
+    Configure(Box<Settings>),
+    /// Make the project frame rate the one the LTC arrives at.
+    UseLtcFps,
+    /// Scene and number of the next take: a new scene starts counting
+    /// afresh; `take: None` numbers it by itself. Refused while recording,
+    /// and for a take that exists.
+    SetSlate {
+        scene: Option<String>,
+        take: Option<u32>,
+    },
+    /// Look for audio inputs again (`Snapshot::audio_inputs`).
+    ListDevices,
     /// The screen this program was started from is gone.
     TerminalLost,
     /// Demo only: simulate a device dropping out / coming back.
@@ -274,7 +306,7 @@ mod tests {
     fn src(name: &'static str, lock: TcLock, tc: bool) -> TcSource {
         TcSource {
             name,
-            device: "",
+            device: String::new(),
             lock,
             timecode: tc.then(|| Timecode::from_frames(0, 25)),
             rate: FrameRate::FPS_25,
@@ -290,6 +322,7 @@ mod tests {
             recording: None,
             rec_waiting: false,
             next_take: 1,
+            take_set: false,
             storage_left_secs: None,
             rec_dir: String::new(),
             rec_format: "24-bit",
@@ -306,14 +339,19 @@ mod tests {
                     TxStatus { name: String::new(), battery_pct: None, link: false },
                 ],
             },
-            mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
-            audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
+            mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false, receiving: false },
+            audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false, receiving: false },
             ble_link: BleLink::new(false, None),
             destinations: Vec::new(),
             last_end: None,
             events: VecDeque::new(),
             events_total: 0,
             demo: true,
+            settings: None,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            ble_seen: Vec::new(),
+            fps_mismatch: None,
             stalled: false,
         }
     }

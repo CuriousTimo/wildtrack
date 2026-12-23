@@ -205,7 +205,7 @@ impl fmt::Display for Layout {
     }
 }
 
-fn parse_rate(value: &str) -> Result<FrameRate, String> {
+pub fn parse_rate(value: &str) -> Result<FrameRate, String> {
     Ok(match value {
         "23.976" | "23.98" => FrameRate { num: 24_000, den: 1001 },
         "29.97" => FrameRate { num: 30_000, den: 1001 },
@@ -354,8 +354,18 @@ pub struct BleConfig {
 #[derive(Debug)]
 pub enum BleUpdate {
     Event(Level, String),
-    Link { connected: bool, rssi_dbm: Option<i16> },
-    Packet { at: Instant, data: Vec<u8> },
+    Link {
+        connected: bool,
+        rssi_dbm: Option<i16>,
+    },
+    Packet {
+        at: Instant,
+        data: Vec<u8>,
+    },
+    /// Names of the BLE devices the last scan saw.
+    Seen(Vec<String>),
+    /// The name of the device being connected to.
+    Device(String),
 }
 
 /// Starts the BLE thread. `target` narrows the device by name or id; without
@@ -443,12 +453,13 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 async fn session(out: &mut Out<'_>, target: Option<&str>) -> Res<Ended> {
     let adapter = ble_explore::adapter().await?;
-    let peripheral = find_blue(&adapter, target).await?;
+    let peripheral = find_blue(out, &adapter, target).await?;
     let name = peripheral
         .properties()
         .await?
         .and_then(|p| p.local_name.or(p.advertisement_name))
         .unwrap_or_else(|| peripheral.id().to_string());
+    out.send(BleUpdate::Device(name.clone()));
     peripheral.connect().await?;
     let result = stream(out, &peripheral, &name).await;
     peripheral.disconnect().await.ok();
@@ -520,7 +531,7 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
         peripheral.subscribe(c).await?;
     }
     let subscribed: Vec<String> = picked.iter().map(|c| c.uuid.to_string()).collect();
-    out.event(Level::Info, format!("UltraSync BLUE {name} connected, subscribed to {}", subscribed.join(", ")));
+    out.event(Level::Info, format!("{name} connected, subscribed to {}", subscribed.join(", ")));
     if !out.send(BleUpdate::Link { connected: true, rssi_dbm: rssi(peripheral).await }) {
         return Ok(Ended::Closed);
     }
@@ -584,26 +595,37 @@ async fn rssi(p: &Peripheral) -> Option<i16> {
 }
 
 /// Scans for the BLUE: the UltraSync service or name, narrowed by `target`.
-async fn find_blue(adapter: &Adapter, target: Option<&str>) -> Res<Peripheral> {
+/// The names it sees go to the screens, to choose from.
+async fn find_blue(out: &Out<'_>, adapter: &Adapter, target: Option<&str>) -> Res<Peripheral> {
     adapter.start_scan(ScanFilter::default()).await?;
     let needle = target.map(str::to_lowercase);
     let deadline = Instant::now() + SCAN_FOR;
-    while Instant::now() < deadline {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = None;
+    'scan: while Instant::now() < deadline {
         for p in adapter.peripherals().await? {
             let Some(props) = p.properties().await? else { continue };
-            let name = props.local_name.or(props.advertisement_name).unwrap_or_default().to_lowercase();
+            let shown = props.local_name.or(props.advertisement_name).unwrap_or_default();
+            let name = shown.to_lowercase();
+            if !shown.is_empty() {
+                seen.insert(shown);
+            }
             let hit = match &needle {
                 Some(n) => name.contains(n) || p.id().to_string().to_lowercase().contains(n),
                 None => props.services.contains(&ULTRASYNC_SERVICE) || name.contains("ultrasync"),
             };
             if hit {
-                adapter.stop_scan().await.ok();
-                return Ok(p);
+                found = Some(p);
+                break 'scan;
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     adapter.stop_scan().await.ok();
+    out.send(BleUpdate::Seen(seen.into_iter().collect()));
+    if let Some(p) = found {
+        return Ok(p);
+    }
     Err(match target {
         Some(t) => format!("no BLE device matching \"{t}\" (see `wildtrack ble scan`)"),
         None => "no UltraSync BLUE found (is its Bluetooth menu open?)".to_string(),

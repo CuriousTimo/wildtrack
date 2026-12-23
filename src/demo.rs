@@ -51,10 +51,11 @@ impl Demo {
             recording: None,
             rec_waiting: false,
             next_take: 1,
+            take_set: false,
             storage_left_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
             rec_dir: "/media/sd".into(),
             rec_format: "24-bit",
-            channels: ["CH1 DJI Mic 2", "CH2 DJI Mic Mini", "LTC in (RK809)"]
+            channels: ["CH1 DJI Mic 2", "CH2 DJI Mic Mini", "LTC in"]
                 .into_iter()
                 .map(|name| ChannelMeter {
                     name: name.into(),
@@ -62,11 +63,12 @@ impl Demo {
                     peak_db: FLOOR_DB,
                     peak_hold_db: FLOOR_DB,
                     clipped: false,
+                    ltc: name == "LTC in",
                 })
                 .collect(),
             ltc: TcSource {
                 name: "LTC",
-                device: "Deity TC-1",
+                device: "Line in, channel 1".into(),
                 lock: TcLock::Locked,
                 timecode: None,
                 rate,
@@ -77,7 +79,7 @@ impl Demo {
             },
             ble: TcSource {
                 name: "BLE",
-                device: "UltraSync BLUE",
+                device: "BLE timecode".into(),
                 lock: TcLock::Locked,
                 timecode: None,
                 rate,
@@ -96,8 +98,8 @@ impl Demo {
                     TxStatus { name: "DJI Mic Mini".into(), battery_pct: Some(64), link: true },
                 ],
             },
-            mic_in: MicInStatus { device: "RK809 mic in".into(), sample_rate: SAMPLE_RATE, open: true },
-            audio_in: MicInStatus { device: "DJI receiver".into(), sample_rate: SAMPLE_RATE, open: true },
+            mic_in: MicInStatus { device: "Onboard in".into(), sample_rate: SAMPLE_RATE, open: true, receiving: true },
+            audio_in: MicInStatus { device: "USB audio".into(), sample_rate: SAMPLE_RATE, open: true, receiving: true },
             ble_link: BleLink::new(true, Some(-61)),
             destinations: vec![DestStatus {
                 path: "/media/sd".into(),
@@ -109,6 +111,11 @@ impl Demo {
             events: VecDeque::new(),
             events_total: 0,
             demo: true,
+            settings: Some(crate::settings::Settings::default()),
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            ble_seen: Vec::new(),
+            fps_mismatch: None,
             stalled: false,
         };
         snap.push_event(Level::Info, "Demo mode: all devices are simulated");
@@ -371,6 +378,29 @@ impl Source for Demo {
             Command::Mark => return Ok(Some(self.mark())),
             Command::SimulateFault(f) => self.toggle_fault(f),
             Command::TerminalLost => {}
+            // Settings are kept and shown; the simulated devices stay as they are.
+            Command::Configure(settings) => {
+                if running.is_some() {
+                    return Err("Stop recording first.".into());
+                }
+                settings.check_from_screen()?;
+                self.snap.push_event(Level::Info, format!("Settings changed ({} fps)", settings.fps));
+                self.snap.settings = Some(*settings);
+            }
+            Command::SetSlate { scene, take } => {
+                if running.is_some() {
+                    return Err("Stop recording first.".into());
+                }
+                if let Some(s) = self.snap.settings.as_mut() {
+                    s.scene = scene;
+                }
+                (self.snap.next_take, self.snap.take_set) = (take.unwrap_or(1), take.is_some());
+            }
+            Command::UseLtcFps => return Err("The LTC already runs at the project frame rate.".into()),
+            Command::ListDevices => {
+                self.snap.audio_inputs = vec!["USB audio".into(), "Onboard in".into()];
+                self.snap.audio_outputs = vec!["Onboard out".into()];
+            }
         }
         Ok(None)
     }

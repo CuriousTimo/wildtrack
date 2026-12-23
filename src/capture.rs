@@ -109,6 +109,12 @@ impl Capture {
         self.errors.pop().ok()
     }
 
+    /// When the last block of audio arrived; `None` before the first.
+    pub fn last_block(&self) -> Option<Instant> {
+        let ns = self.stats.last_block_ns.load(Ordering::Acquire);
+        (ns > 0).then(|| self.epoch + Duration::from_nanos(ns))
+    }
+
     /// Samples ready to read, and when the last of them arrived. Two streams
     /// read in the same tick differ by up to a block; this tells how much.
     pub fn available(&self) -> (usize, Instant) {
@@ -136,6 +142,33 @@ pub struct InputInfo {
     pub is_default: bool,
     pub default_config: Option<String>,
     pub configs: Vec<String>,
+}
+
+/// Names of the audio inputs, each once, without probing their formats: for
+/// a list to choose from. A name picks the card's first PCM, its `hw:` one
+/// (see `pick_device`). ALSA's `null` device is no input. Empty when the
+/// audio system cannot be asked.
+pub fn input_names() -> Vec<String> {
+    let host = cpal::default_host();
+    host.input_devices().map(unique_names).unwrap_or_default()
+}
+
+/// Names of the audio outputs, the same way as [`input_names`]: so they
+/// can be given a description.
+pub fn output_names() -> Vec<String> {
+    let host = cpal::default_host();
+    host.output_devices().map(unique_names).unwrap_or_default()
+}
+
+fn unique_names(devices: impl Iterator<Item = cpal::Device>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for d in devices.filter(|d| device_id(d) != "null") {
+        let name = d.to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub fn list_inputs() -> Result<Vec<InputInfo>, Box<dyn Error>> {

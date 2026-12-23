@@ -6,16 +6,20 @@ mod demo;
 mod dji;
 mod engine;
 mod eventlog;
+mod files;
 mod live;
 mod ltc;
 mod ltc_file;
 mod meters;
 mod recorder;
+mod settings;
 mod state;
 mod storage;
 mod timecode;
 mod tui;
+mod tui_settings;
 mod web;
+mod zip;
 
 use std::error::Error;
 use std::io::Write;
@@ -36,8 +40,20 @@ use crate::state::{Command, Level, Source};
 #[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Run the terminal UI with simulated devices (no hardware needed).
-    #[arg(long, conflicts_with_all = ["audio_device", "ltc_device", "ltc_channel", "buffer", "ble", "ble_device", "ble_layout", "log"])]
+    #[arg(long, conflicts_with_all = ["audio_device", "ltc_device", "ltc_channel", "buffer", "ble", "ble_device", "ble_layout", "log", "config", "fps"])]
     demo: bool,
+
+    /// Settings file. The options below go before it; a change made in the
+    /// TUI or the web GUI is written to it
+    /// [default: ~/.config/wildtrack/config.toml].
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Project frame rate: 23.976, 24, 25, 29.97, 29.97df, 30, 48, 50,
+    /// 59.94 or 60. BLE timecode runs at it; LTC at another rate is pointed
+    /// out [default: 25].
+    #[arg(long, value_parser = parse_fps)]
+    fps: Option<String>,
 
     /// Main audio input: its id or part of its name (see `wildtrack devices`);
     /// the default input if omitted.
@@ -59,14 +75,16 @@ struct Cli {
     /// Where takes are recorded (a dated folder is created inside).
     /// Repeat to record every take to several drives at once. The default is
     /// the microSD card's mount point: takes never go to the eMMC, so while no
-    /// card is mounted there the destination shows `not mounted`.
-    #[arg(long = "rec-dir", default_value = "/media/sd")]
+    /// card is mounted there the destination shows `not mounted`
+    /// [default: /media/sd].
+    #[arg(long = "rec-dir")]
     rec_dirs: Vec<PathBuf>,
 
     /// Sample format of the recorded files. Use float32 with inputs that
-    /// deliver 32-bit float; with 24-bit inputs it only makes files larger.
-    #[arg(long, value_enum, default_value_t)]
-    format: recorder::SampleFormat,
+    /// deliver 32-bit float; with 24-bit inputs it only makes files larger
+    /// [default: int24].
+    #[arg(long, value_enum)]
+    format: Option<recorder::SampleFormat>,
 
     /// Receive BLE timecode from the UltraSync BLUE.
     #[arg(long)]
@@ -78,9 +96,9 @@ struct Cli {
 
     /// Where the timecode sits in a BLE packet [default: h=2,m=3,s=4,f=5,
     /// the UltraSync BLUE timecode state]: h=..,m=..,s=..,f=..[,bcd] or count,
-    /// then [,fps=25][,df][,lat=ms]. Implies --ble.
-    #[arg(long, value_parser = ble_tc::Layout::parse)]
-    ble_layout: Option<ble_tc::Layout>,
+    /// then [,lat=ms]. The frame rate is --fps. Implies --ble.
+    #[arg(long, value_parser = parse_layout)]
+    ble_layout: Option<String>,
 
     /// File that gets every event, with date and time
     /// [default: ~/.local/state/wildtrack/events.log].
@@ -259,10 +277,10 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
     // Dropping the engine here ends a running take and finishes its files.
 }
 
-fn live_engine(cli: Cli) -> std::io::Result<engine::Engine> {
+fn live_engine(cli: Cli) -> Result<engine::Engine, Box<dyn Error>> {
     // The event log is a help, not a condition: without it the recorder still runs.
     let mut notes = Vec::new();
-    let log = match cli.log.or_else(eventlog::default_path) {
+    let log = match cli.log.clone().or_else(eventlog::default_path) {
         Some(path) => match eventlog::EventLog::open(&path) {
             Ok(log) => {
                 notes.push((Level::Info, format!("Events are also written to {}", path.display())));
@@ -275,20 +293,64 @@ fn live_engine(cli: Cli) -> std::io::Result<engine::Engine> {
         },
         None => None,
     };
-    let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
-    let config = live::LiveConfig {
-        audio: CaptureConfig { device: cli.audio_device, buffer_frames: cli.buffer, ..Default::default() },
-        ltc_device: cli.ltc_device,
-        ltc_channel,
-        rec_dirs: cli.rec_dirs,
-        format: cli.format,
-        ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some()).then_some(ble_tc::BleConfig {
-            target: cli.ble_device,
-            layout: Some(cli.ble_layout.unwrap_or_else(ble_tc::Layout::ultrasync)),
-        }),
-        notes,
+    // A broken settings file stops the start: guessing could record to the wrong place.
+    let save_to = cli.config.clone().or_else(settings::default_path);
+    let mut s = match &save_to {
+        Some(path) => {
+            let s = settings::Settings::load(path)?;
+            if path.exists() {
+                notes.push((Level::Info, format!("Settings from {}", path.display())));
+            }
+            s
+        }
+        None => settings::Settings::default(),
     };
-    engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)
+    apply_cli(&mut s, cli);
+    s.check()?;
+    let config = live::LiveConfig { settings: s, save_to, notes };
+    Ok(engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)?)
+}
+
+/// Options given on the command line go before the settings file.
+fn apply_cli(s: &mut settings::Settings, cli: Cli) {
+    if let Some(fps) = cli.fps {
+        s.fps = fps;
+    }
+    if cli.audio_device.is_some() {
+        s.audio_device = cli.audio_device;
+    }
+    if cli.ltc_device.is_some() {
+        s.ltc_device = cli.ltc_device;
+    }
+    if cli.ltc_channel.is_some() {
+        s.ltc_channel = cli.ltc_channel;
+    }
+    if cli.buffer.is_some() {
+        s.buffer = cli.buffer;
+    }
+    if !cli.rec_dirs.is_empty() {
+        s.rec_dirs = cli.rec_dirs;
+    }
+    if let Some(f) = cli.format {
+        s.format = f;
+    }
+    if cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some() {
+        s.ble = true;
+    }
+    if cli.ble_device.is_some() {
+        s.ble_device = cli.ble_device;
+    }
+    if cli.ble_layout.is_some() {
+        s.ble_layout = cli.ble_layout;
+    }
+}
+
+fn parse_fps(text: &str) -> Result<String, String> {
+    settings::ProjectRate::parse(text).map(|r| r.key())
+}
+
+fn parse_layout(text: &str) -> Result<String, String> {
+    ble_tc::Layout::parse(text).map(|_| text.to_string())
 }
 
 /// Keeps a running take going after the screen was lost, until the take

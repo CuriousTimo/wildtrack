@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate};
 
-use crate::recorder;
+use crate::recorder::{self, TakeId};
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// A destination that has not answered for this long is not used.
@@ -26,13 +26,13 @@ pub const FAT32_MAX_FILE: u64 = u32::MAX as u64;
 
 /// Where Linux mounts removable drives.
 #[cfg(unix)]
-const MOUNT_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
+pub const MOUNT_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub free_bytes: u64,
-    /// Next free take number in the folder of this day.
-    pub next_take: (NaiveDate, u32),
+    /// The takes in the folder of this day.
+    pub takes: (NaiveDate, Vec<TakeId>),
     /// The largest file the drive can hold, when that is a limit in
     /// practice (FAT32: 4 GiB).
     pub max_file_bytes: Option<u64>,
@@ -117,12 +117,45 @@ impl Dest {
     }
 }
 
-/// The next take number: past everything on the drives and past the last
-/// take of this run. Numbering restarts each day.
-pub fn next_take(dests: &[Dest], last: Option<(NaiveDate, u32)>, today: NaiveDate, now: Instant) -> u32 {
-    let on_drives = dests.iter().filter_map(|d| d.status(now).ok()).map(|r| r.next_take);
-    let after_last = last.map(|(day, n)| (day, n + 1));
-    on_drives.chain(after_last).filter(|(day, _)| *day == today).map(|(_, n)| n).max().unwrap_or(1)
+/// Today's takes of `scene` on the drives and of this run.
+fn numbers<'a>(
+    dests: &'a [Dest],
+    last: Option<&'a (NaiveDate, TakeId)>,
+    today: NaiveDate,
+    now: Instant,
+    scene: Option<&'a str>,
+) -> impl Iterator<Item = u32> + 'a {
+    let on_drives = dests
+        .iter()
+        .filter_map(move |d| d.status(now).ok())
+        .filter(move |r| r.takes.0 == today)
+        .flat_map(|r| r.takes.1.iter());
+    let this_run = last.filter(move |(day, _)| *day == today).map(|(_, id)| id);
+    on_drives.chain(this_run).filter(move |(s, _)| s.as_deref() == scene).map(|&(_, n)| n)
+}
+
+/// The next take number of `scene`: past its takes on the drives and past
+/// the last take of this run. Numbering restarts each day.
+pub fn next_take(
+    dests: &[Dest],
+    last: Option<&(NaiveDate, TakeId)>,
+    today: NaiveDate,
+    now: Instant,
+    scene: Option<&str>,
+) -> u32 {
+    numbers(dests, last, today, now, scene).max().map_or(1, |n| n + 1)
+}
+
+/// Whether take `take` of `scene` was recorded today, on a drive or in this run.
+pub fn taken(
+    dests: &[Dest],
+    last: Option<&(NaiveDate, TakeId)>,
+    today: NaiveDate,
+    now: Instant,
+    scene: Option<&str>,
+    take: u32,
+) -> bool {
+    numbers(dests, last, today, now, scene).any(|n| n == take)
 }
 
 /// Checks a destination and creates its folder when the drive is there.
@@ -140,7 +173,7 @@ fn check(dir: &Path, at: DateTime<Local>) -> Result<Report, String> {
         .is_some_and(|fs| fs == "vfat" || fs == "msdos");
     Ok(Report {
         free_bytes,
-        next_take: (at.date_naive(), recorder::next_take(dir, at)),
+        takes: (at.date_naive(), recorder::takes_today(dir, at)),
         max_file_bytes: fat32.then_some(FAT32_MAX_FILE),
     })
 }
@@ -245,8 +278,9 @@ mod tests {
         d
     }
 
-    fn report(day: NaiveDate, next: u32) -> Result<Report, String> {
-        Ok(Report { free_bytes: 1_000, next_take: (day, next), max_file_bytes: None })
+    fn report(day: NaiveDate, last: u32) -> Result<Report, String> {
+        let takes = (1..=last).map(|n| (None, n)).chain([(Some("12A".to_string()), 3)]).collect();
+        Ok(Report { free_bytes: 1_000, takes: (day, takes), max_file_bytes: None })
     }
 
     #[test]
@@ -328,11 +362,17 @@ garbage line
             d
         };
         let now = Instant::now();
-        let dests = [dest(report(today, 1)), dest(report(today, 10)), dest(Err("not mounted".into()))];
-        assert_eq!(next_take(&dests, None, today, now), 10);
-        assert_eq!(next_take(&dests, Some((today, 12)), today, now), 13, "report not updated yet");
-        assert_eq!(next_take(&dests, Some((yesterday, 40)), today, now), 10);
-        assert_eq!(next_take(&[dest(report(yesterday, 8))], Some((yesterday, 7)), today, now), 1);
+        let dests = [dest(report(today, 0)), dest(report(today, 9)), dest(Err("not mounted".into()))];
+        assert_eq!(next_take(&dests, None, today, now, None), 10);
+        assert_eq!(next_take(&dests, Some(&(today, (None, 12))), today, now, None), 13, "report not updated yet");
+        assert_eq!(next_take(&dests, Some(&(yesterday, (None, 40))), today, now, None), 10);
+        assert_eq!(next_take(&[dest(report(yesterday, 7))], Some(&(yesterday, (None, 7))), today, now, None), 1);
+        // Each scene counts on its own.
+        assert_eq!(next_take(&dests, None, today, now, Some("12A")), 4);
+        assert_eq!(next_take(&dests, None, today, now, Some("12B")), 1);
+        assert!(taken(&dests, None, today, now, Some("12A"), 3));
+        assert!(!taken(&dests, None, today, now, Some("12A"), 2));
+        assert!(taken(&dests, None, today, now, None, 9));
     }
 
     #[test]
@@ -341,7 +381,7 @@ garbage line
         let at = Local::now();
         let r = check(&dir, at).unwrap();
         assert!(r.free_bytes > 0);
-        assert_eq!(r.next_take, (at.date_naive(), 1));
+        assert_eq!(r.takes, (at.date_naive(), Vec::new()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

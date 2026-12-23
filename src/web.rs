@@ -18,9 +18,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
@@ -250,6 +251,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/login", post(login))
         .route("/session", get(session))
         .route("/ws", get(socket))
+        .route("/files", get(file_list))
+        .route("/files/{dest}/{day}/{name}", get(download).delete(remove))
+        .route("/zip/{dest}/{day}", get(download_day))
         .layer(DefaultBodyLimit::max(MAX_LOGIN_BODY))
         .layer(axum::middleware::map_response(harden))
         .with_state(app)
@@ -323,6 +327,202 @@ async fn login(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
 
 /// Lets the page find out why its WebSocket was refused: 401 means the PIN
 /// is wanted again (the recorder restarted), and the page reloads.
+/// How long a drive may take to answer a file request: a hung card must
+/// not hold up the page for good.
+const FILES_WITHIN: Duration = Duration::from_secs(10);
+/// Read in pieces this large for a download.
+const CHUNK: usize = 256 * 1024;
+
+/// Runs file system work off the page's thread, with a time limit.
+async fn on_drive<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    match tokio::time::timeout(FILES_WITHIN, tokio::task::spawn_blocking(work)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("failed".into()),
+        Err(_) => Err("the drive does not answer".into()),
+    }
+}
+
+fn refused(status: StatusCode, text: impl Into<String>) -> Response {
+    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text.into()).into_response()
+}
+
+/// The recording folders, and whether a take runs. Reading a card while a
+/// take is written to it could hold up the writer: files wait for STOP.
+fn file_state(app: &App) -> (Vec<std::path::PathBuf>, bool) {
+    let (_, _, snap) = app.remote.latest();
+    let dirs = snap.settings.as_ref().map(|s| s.rec_dirs.clone()).unwrap_or_default();
+    (dirs, snap.recording.is_some() || snap.rec_waiting)
+}
+
+/// The takes on every destination, as JSON.
+async fn file_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.signed_in(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (dirs, recording) = file_state(&app);
+    if recording {
+        return refused(StatusCode::CONFLICT, "Files can be looked at after STOP.");
+    }
+    match on_drive(move || Ok(crate::files::list(&dirs))).await {
+        Ok(dests) => {
+            let body = serde_json::json!({ "dests": dests }).to_string();
+            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+        }
+        Err(e) => refused(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
+}
+
+/// One take, as a download.
+async fn download(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath((dest, day, name)): UrlPath<(usize, String, String)>,
+) -> Response {
+    if !app.signed_in(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (dirs, recording) = file_state(&app);
+    if recording {
+        return refused(StatusCode::CONFLICT, "Downloads wait until the take is stopped.");
+    }
+    let Some(dir) = dirs.get(dest).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+    let file_name = name.clone();
+    let opened = on_drive(move || {
+        let path = crate::files::resolve(&dir, &day, &name)?;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{name}: {}", e.kind()))?;
+        let len = file.metadata().map_err(|e| format!("{name}: {}", e.kind()))?.len();
+        Ok((file, len))
+    })
+    .await;
+    let (mut file, len) = match opened {
+        Ok(f) => f,
+        Err(e) => return refused(StatusCode::NOT_FOUND, e),
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let piece = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => Ok(Bytes::copy_from_slice(&buf[..n])),
+                Err(e) => Err(e),
+            };
+            let failed = piece.is_err();
+            // The page went away: stop reading.
+            if tx.blocking_send(piece).is_err() || failed {
+                break;
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|piece| (piece, rx)) });
+    let disposition = format!("attachment; filename=\"{file_name}\"");
+    (
+        [
+            (header::CONTENT_TYPE, "audio/wav".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Hands what is written to it to the page in pieces of [`CHUNK`].
+struct ToPage {
+    tx: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+    buf: Vec<u8>,
+}
+
+impl io::Write for ToPage {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= CHUNK {
+            self.flush()?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let piece = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
+        // The page went away: stop.
+        self.tx.blocking_send(Ok(piece)).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+}
+
+/// All takes of one day, as one zip archive made while it goes out.
+async fn download_day(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath((dest, day)): UrlPath<(usize, String)>,
+) -> Response {
+    if !app.signed_in(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (dirs, recording) = file_state(&app);
+    if recording {
+        return refused(StatusCode::CONFLICT, "Downloads wait until the take is stopped.");
+    }
+    let Some(dir) = dirs.get(dest).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+    let file_name = format!("wildtrack-{day}.zip");
+    let entries = match on_drive(move || crate::files::day_entries(&dir, &day)).await {
+        Ok(entries) => entries,
+        Err(e) => return refused(StatusCode::NOT_FOUND, e),
+    };
+    let len = crate::zip::length(&entries);
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut out = ToPage { tx: tx.clone(), buf: Vec::with_capacity(CHUNK) };
+        if let Err(e) = crate::zip::write(&entries, &mut out)
+            && e.kind() != io::ErrorKind::BrokenPipe
+        {
+            // Ends the download as failed rather than short and "complete".
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|piece| (piece, rx)) });
+    (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\"")),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Deletes one take.
+async fn remove(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    UrlPath((dest, day, name)): UrlPath<(usize, String, String)>,
+) -> Response {
+    if !same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !app.signed_in(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (dirs, recording) = file_state(&app);
+    if recording {
+        return refused(StatusCode::CONFLICT, "Stop recording first.");
+    }
+    let Some(dir) = dirs.get(dest).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+    let shown = format!("{}/{day}/{name}", dir.display());
+    match on_drive(move || crate::files::delete(&dir, &day, &name)).await {
+        Ok(()) => {
+            app.remote.note(Level::Info, format!("Deleted {shown} (web {})", peer.ip()));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => refused(StatusCode::NOT_FOUND, e),
+    }
+}
+
 async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {
     match app.signed_in(&headers) {
         true => StatusCode::NO_CONTENT,
@@ -433,6 +633,10 @@ fn command(asked: &wire::In) -> Option<Command> {
         ("mark", _) => Some(Command::Mark),
         ("start_record", _) => Some(Command::StartRecord),
         ("stop_record", Some(take)) => Some(Command::StopRecord { take }),
+        ("configure", _) => asked.settings.clone().map(Command::Configure),
+        ("use_ltc_fps", _) => Some(Command::UseLtcFps),
+        ("list_devices", _) => Some(Command::ListDevices),
+        ("set_slate", take) => Some(Command::SetSlate { scene: asked.scene.clone(), take }),
         _ => None,
     }
 }
@@ -849,5 +1053,30 @@ mod tests {
         drop(rig);
         let ended = (0..200).any(|_| page.read().is_err());
         assert!(ended);
+    }
+
+    #[test]
+    fn files_need_the_pin_and_stay_in_the_take_folders() {
+        let (_rig, addr) = rig();
+        assert_eq!(get(addr, "/files", &[]).status, 401);
+        assert_eq!(get(addr, "/zip/0/2026-12-23", &[]).status, 401);
+        assert_eq!(get(addr, "/files/0/2026-12-23/T001_20261223_100000.wav", &[]).status, 401);
+        let cookie = sign_in(addr);
+        let listed = get(addr, "/files", &[("Cookie", &cookie)]);
+        assert_eq!(listed.status, 200);
+        let v: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+        assert!(v["dests"][0]["dir"].is_string(), "{}", listed.body);
+        for path in [
+            "/files/0/2026-12-23/T001_20261223_100000.wav",
+            "/files/0/..%2F..%2Fetc/passwd",
+            "/files/9/2026-12-23/x.wav",
+        ] {
+            assert_eq!(get(addr, path, &[("Cookie", &cookie)]).status, 404, "{path}");
+        }
+        for path in ["/zip/0/2026-12-23", "/zip/0/..", "/zip/9/2026-12-23"] {
+            assert_eq!(get(addr, path, &[("Cookie", &cookie)]).status, 404, "{path}");
+        }
+        let foreign = [("Cookie", cookie.as_str()), ("Origin", "http://evil.example")];
+        assert_eq!(http(addr, "DELETE", "/files/0/2026-12-23/T001_20261223_100000.wav", &foreign, "").status, 403);
     }
 }

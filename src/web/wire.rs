@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{RATES, Settings};
 use crate::state::{DestState, EndWhy, Level, MicInStatus, Snapshot, TcLock, TcSource};
 
 /// Raised when a page built for the old messages could misread the new ones.
@@ -29,6 +30,12 @@ pub struct In {
     pub id: u64,
     #[serde(default)]
     pub take: Option<u32>,
+    /// With `set_slate`: the scene, `None` for none.
+    #[serde(default)]
+    pub scene: Option<String>,
+    /// With `configure`: all settings, as the page shows them.
+    #[serde(default)]
+    pub settings: Option<Box<Settings>>,
 }
 
 #[derive(Serialize)]
@@ -118,6 +125,7 @@ struct Snap<'a> {
     recording: Option<Rec>,
     rec_waiting: bool,
     next_take: u32,
+    take_set: bool,
     storage_left_secs: Option<u64>,
     rec_dir: &'a str,
     rec_format: &'a str,
@@ -132,6 +140,14 @@ struct Snap<'a> {
     destinations: Vec<Dest<'a>>,
     demo: bool,
     stalled: bool,
+    /// `None` where settings cannot be changed.
+    settings: Option<&'a Settings>,
+    audio_inputs: &'a [String],
+    audio_outputs: &'a [String],
+    ble_seen: &'a [String],
+    /// The LTC's frame rate while it differs from the project's.
+    fps_mismatch: Option<&'a str>,
+    fps_options: &'static [&'static str],
 }
 
 #[derive(Serialize)]
@@ -184,6 +200,7 @@ struct Input<'a> {
     device: &'a str,
     sample_rate: u32,
     open: bool,
+    receiving: bool,
 }
 
 #[derive(Serialize)]
@@ -258,7 +275,7 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
     fn tc(t: &TcSource) -> Tc<'_> {
         Tc {
             name: t.name,
-            device: t.device,
+            device: &t.device,
             lock: match t.lock {
                 TcLock::Locked => "Locked",
                 TcLock::Freewheel => "Freewheel",
@@ -270,7 +287,7 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
         }
     }
     fn input(i: &MicInStatus) -> Input<'_> {
-        Input { device: &i.device, sample_rate: i.sample_rate, open: i.open }
+        Input { device: &i.device, sample_rate: i.sample_rate, open: i.open, receiving: i.receiving }
     }
     let snap = Snap {
         recording: s.recording.as_ref().map(|r| Rec {
@@ -280,10 +297,11 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
         }),
         rec_waiting: s.rec_waiting,
         next_take: s.next_take,
+        take_set: s.take_set,
         storage_left_secs: s.storage_left_secs,
         rec_dir: &s.rec_dir,
         rec_format: s.rec_format,
-        channels: s.channels.iter().map(|c| Channel { name: &c.name, ltc: c.name.starts_with("LTC in") }).collect(),
+        channels: s.channels.iter().map(|c| Channel { name: &c.name, ltc: c.ltc }).collect(),
         ltc: tc(&s.ltc),
         ble: tc(&s.ble),
         ltc_ble_offset_ms: s.ltc_ble_offset_ms.filter(|x| x.is_finite()),
@@ -318,6 +336,12 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
             .collect(),
         demo: s.demo,
         stalled,
+        settings: s.settings.as_ref(),
+        audio_inputs: &s.audio_inputs,
+        audio_outputs: &s.audio_outputs,
+        ble_seen: &s.ble_seen,
+        fps_mismatch: s.fps_mismatch.as_deref(),
+        fps_options: &RATES,
     };
     let extra = Extra {
         tc: Anchors { ltc: anchor(&s.ltc, epoch), ble: anchor(&s.ble, epoch) },
@@ -349,7 +373,7 @@ pub fn change_key(s: &Snapshot, stalled: bool) -> String {
         (
             s.recording.as_ref().map(|r| (r.take, r.holes)),
             s.rec_waiting,
-            s.next_take,
+            (s.next_take, s.take_set),
             s.rec_format,
             s.storage_left_secs.map(|secs| secs < 1800),
             stalled,
@@ -367,6 +391,7 @@ pub fn change_key(s: &Snapshot, stalled: bool) -> String {
     for c in &s.channels {
         let _ = write!(k, "{:?}", c.name);
     }
+    let _ = write!(k, "{:?}", (&s.settings, &s.audio_inputs, &s.audio_outputs, &s.ble_seen, &s.fps_mismatch));
     for d in &s.destinations {
         let _ = write!(k, "{:?}", (&d.path, d.state, &d.note, d.free_secs.is_some()));
     }

@@ -16,13 +16,16 @@
   /* Two accents only. Red = recording, nothing else. Yellow = needs attention. */
   --bg:#000; --ink:#f3f1ea; --mid:#aaa79d; --line:#45433d; --track:#23221f;
   --red:#d4122a; --on-red:#fff; --warn:#ffd21f; --on-warn:#000;
+  /* Level zones: up to -12 dBFS, to -6, above. */
+  --lv-ok:#2fbf4a; --lv-hi:#ffd21f; --lv-over:#ff3b4e;
   --rule:1px;
   --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   color-scheme:dark;
 }
-:root[data-theme="sun"]{
+:root[data-theme="light"]{
   --bg:#fff; --ink:#000; --mid:#44423d; --line:#000; --track:#d9d7d0;
   --red:#c2001c; --rule:2px;
+  --lv-ok:#138a2a; --lv-hi:#c99700; --lv-over:#c2001c;
   color-scheme:light;
 }
 *{box-sizing:border-box}
@@ -76,7 +79,7 @@ ul{list-style:none}
 .al b{display:block;font-size:17px}
 .al button{min-width:64px;min-height:44px;font-weight:700;text-decoration:underline;padding:0 12px}
 .al :focus-visible{outline-color:#000;outline-offset:-4px}
-:root[data-theme="sun"] .al{box-shadow:inset 0 0 0 2px #000}
+:root[data-theme="light"] .al{box-shadow:inset 0 0 0 2px #000}
 .al.big::before{background-size:auto}
 .al.big div{padding:12px 12px}
 .al.big b{font-size:22px;line-height:1.15;margin-bottom:4px}
@@ -109,8 +112,9 @@ ul{list-style:none}
 .ch.clipped .clip{visibility:visible}
 .bar{position:relative;height:20px;background:var(--track);overflow:hidden}
 .bar>*{position:absolute;top:0;bottom:0;left:0}
-.bar .p{width:100%;background:var(--mid);transform-origin:left;transform:scaleX(0)}
-.bar .r{width:100%;background:var(--ink);transform-origin:left;transform:scaleX(0)}
+.bar .p,.bar .r{width:100%;clip-path:inset(0 100% 0 0);
+  background:linear-gradient(to right,var(--lv-ok) 0 80%,var(--lv-hi) 80% 90%,var(--lv-over) 90%)}
+.bar .p{opacity:.45}
 .bar .hot{left:90%;right:0;background:repeating-linear-gradient(135deg,transparent 0 4px,var(--line) 4px 6px);opacity:.7}
 .bar .h{width:4px;background:var(--ink);left:0;box-shadow:0 0 0 2px var(--bg)}
 .bar .h.over{background:var(--warn);width:7px}
@@ -167,6 +171,62 @@ section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
 .dock button:disabled{border-style:dashed;background:none;color:var(--mid);border-color:var(--mid);cursor:not-allowed}
 .dock button:disabled i{background:var(--mid)}
 
+/* ---------- settings ---------- */
+#openFiles{min-height:44px;font-size:15px;text-decoration:underline;text-underline-offset:3px}
+dialog#files{width:min(760px,calc(100vw - 20px))}
+#files h3{font-size:16px;margin:14px 0 2px;word-break:break-all}
+#files h3 small{font-weight:400;color:var(--mid);font-size:13px}
+#files .day{font-weight:700;color:var(--mid);font-size:14px;margin:14px 0 4px;padding-bottom:6px;border-bottom:var(--rule) solid var(--line);
+  display:flex;justify-content:space-between;align-items:center;gap:10px}
+#files .day small{font-weight:400}
+#files .frow{display:grid;grid-template-columns:1fr auto auto;gap:2px 10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
+#files .fn{word-break:break-all}
+#files .fn small,#files .fm{color:var(--mid);font-size:13px}
+#files .fm{grid-column:1}
+#files .fbtn{grid-row:1/3;min-height:40px;display:inline-flex;align-items:center;padding:0 12px;border:2px solid var(--ink);border-radius:4px;
+  font:inherit;font-size:14px;font-weight:700;color:var(--ink);background:none;text-decoration:none;cursor:pointer}
+#files .fbtn.del{border-color:var(--mid);color:var(--mid)}
+#files .none{color:var(--mid)}
+#openSet{min-height:44px;font-size:15px;text-decoration:underline;text-underline-offset:3px}
+dialog.dlg{background:var(--bg);color:var(--ink);border:3px solid var(--ink);border-radius:6px;padding:0;
+  width:min(560px,calc(100vw - 20px));max-height:calc(100dvh - 20px)}
+dialog.dlg::backdrop{background:rgba(0,0,0,.6)}
+.dlg form{display:flex;flex-direction:column;max-height:calc(100dvh - 26px)}
+.dlg .head{display:flex;align-items:baseline;justify-content:space-between;padding:12px 16px;border-bottom:var(--rule) solid var(--line)}
+.dlg .head b{font-size:20px}
+.dlg .fields{overflow-y:auto;padding:4px 16px 12px}
+.dlg fieldset{border:0;border-top:var(--rule) solid var(--line);margin:10px 0 0;padding:8px 0 0}
+.dlg legend{font-weight:700;color:var(--mid);font-size:15px;padding:0}
+.dlg label{display:grid;grid-template-columns:130px 1fr;gap:4px 10px;align-items:center;padding:5px 0;font-size:15px}
+.dlg label small{grid-column:2;color:var(--mid);font-size:13px}
+.dlg input,.dlg select,.dlg textarea{font:inherit;color:var(--ink);background:var(--track);border:2px solid var(--line);
+  border-radius:4px;padding:6px 8px;min-height:40px;width:100%}
+.dlg input[type=checkbox]{width:24px;min-height:24px;justify-self:start;accent-color:var(--ink)}
+.dlg textarea{min-height:64px;resize:vertical}
+.dlg .foot{display:flex;gap:10px;align-items:center;padding:12px 16px;border-top:var(--rule) solid var(--line)}
+.dlg .foot .why{flex:1;font-size:14px;color:var(--mid)}
+.dlg .foot button{min-height:48px;min-width:96px;border:3px solid var(--ink);border-radius:6px;font-weight:800}
+.dlg .foot button.go{background:var(--ink);color:var(--bg)}
+.dlg .foot button:disabled{border-style:dashed;background:none;color:var(--mid);border-color:var(--mid)}
+.dlg .ports{display:flex;flex-direction:column;gap:8px;padding:6px 0}
+.dlg .port{display:grid;grid-template-columns:1fr auto auto;gap:4px 12px;align-items:center;border:2px solid var(--line);border-radius:4px;padding:8px}
+.dlg .port .pn{grid-column:1/-1;font-size:14px;word-break:break-all}
+.dlg .port .pn small{color:var(--mid)}
+.dlg .port label{display:flex;gap:6px;padding:0;font-size:14px;grid-template-columns:none}
+.dlg .port input[type=radio]{width:22px;min-height:22px;accent-color:var(--ink)}
+.dlg .port.out{grid-template-columns:1fr}
+.dlg .hint{color:var(--mid);font-size:13px;margin:2px 0 6px}
+.dlg .none{color:var(--mid);font-size:14px}
+.dlg .err{background:var(--warn);color:var(--on-warn);padding:6px 10px;border-radius:4px;margin-top:10px;font-weight:700}
+.dlg .err:empty{display:none}
+@media (max-width:480px){.dlg label{grid-template-columns:1fr}.dlg label small{grid-column:1}}
+
+.state .right{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:right}
+.state .right:disabled{cursor:default}
+.state .right .chg{display:block;font-size:13px;font-weight:600;text-decoration:underline;text-underline-offset:3px;opacity:.8}
+.state .right:disabled .chg{display:none}
+#slateAuto{min-height:40px;border:2px solid var(--ink);border-radius:4px;font-weight:700;background:none;color:var(--ink);padding:0 12px}
+
 /* ---------- phone on its side ---------- */
 @media (orientation:landscape) and (max-height:500px){
   .app{padding-bottom:84px}
@@ -209,6 +269,8 @@ section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
   <header class="top">
     <h1 id="name">Wildtrack</h1>
     <div class="link" id="link"><i></i><span>Connecting</span></div>
+    <button id="openFiles">Files</button>
+    <button id="openSet">Settings</button>
     <button id="theme"></button>
   </header>
 
@@ -217,7 +279,7 @@ section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
       <div class="state" id="state">
         <div class="hold" id="holdTop"></div>
         <div class="word"><i></i><span id="stWord">&ndash;</span></div>
-        <div class="right"><div class="take" id="stTake"></div><div class="el" id="stEl"></div></div>
+        <button type="button" class="right" id="openSlate" aria-label="Change scene and take"><div class="take" id="stTake"></div><div class="el" id="stEl"></div><span class="chg">Change</span></button>
       </div>
     </div>
     <div class="alerts" id="lost"></div>
@@ -245,12 +307,67 @@ section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
   <div class="sr" id="say" role="status"></div>
 </div>
 
+<dialog id="set" class="dlg" aria-labelledby="setTitle">
+  <form method="dialog" id="setForm" autocomplete="off">
+    <div class="head"><b id="setTitle">Settings</b><small id="setFile"></small></div>
+    <div class="fields">
+      <fieldset><legend>Timecode</legend>
+        <label>Frame rate<select id="fFps"></select><small>The project's. BLE runs at it; LTC at another rate is pointed out.</small></label>
+      </fieldset>
+      <fieldset><legend>Audio</legend>
+        <div class="ports" id="pIn"></div>
+        <p class="hint">Record: the input that is shown and recorded. LTC: the input timecode comes in on; none for no LTC.</p>
+        <label>Channels<input id="fCh" placeholder="all" inputmode="numeric"><small>Of the Record input, shown and recorded, e.g. 1 or 1,2.</small></label>
+        <label>LTC channel<input id="fLtcCh" type="number" min="1" max="64" placeholder="1"><small>Of the LTC input.</small></label>
+        <label>Buffer<input id="fBuf" type="number" min="16" max="8192" placeholder="the default"><small>Frames, e.g. 128.</small></label>
+      </fieldset>
+      <fieldset><legend>Audio outputs</legend>
+        <div class="ports" id="pOut"></div>
+      </fieldset>
+      <fieldset><legend>BLE timecode</legend>
+        <label>On<input id="fBle" type="checkbox"><small>Speaks the UltraSync BLUE protocol.</small></label>
+        <label>Device<input id="fBleDev" list="lBle" placeholder="the first UltraSync"><small>Its name or part of it.</small></label>
+        <label>Layout<input id="fBleLay" placeholder="h=2,m=3,s=4,f=5"><small>Leave empty for the UltraSync BLUE.</small></label>
+      </fieldset>
+      <fieldset><legend>Recording</legend>
+        <label>Folders<textarea id="fDirs" spellcheck="false"></textarea><small>One per line, on a removable drive (/media/…). Every take goes to each.</small></label>
+        <label>Format<select id="fFmt"><option value="int24">24-bit</option><option value="float32">32-bit float</option></select></label>
+        <label>Project<input id="fProj" placeholder="none" maxlength="64"><small>In every take's iXML.</small></label>
+        <label>Tape<input id="fTape" placeholder="the date" maxlength="64"><small>Tape or roll, in every take's iXML.</small></label>
+      </fieldset>
+      <div class="err" id="setErr" role="alert"></div>
+    </div>
+    <div class="foot"><span class="why" id="setWhy"></span><button value="cancel" formnovalidate>Cancel</button><button class="go" id="setGo" value="apply">Apply</button></div>
+  </form>
+  <datalist id="lBle"></datalist>
+</dialog>
+
+<dialog id="files" class="dlg" aria-labelledby="filesTitle">
+  <form method="dialog" autocomplete="off">
+    <div class="head"><b id="filesTitle">Files</b><small id="filesSum"></small></div>
+    <div class="fields" id="filesList"></div>
+    <div class="foot"><span class="why" id="filesWhy"></span><button type="button" id="filesReload">Reload</button><button class="go" value="close">Close</button></div>
+  </form>
+</dialog>
+
+<dialog id="slate" class="dlg" aria-labelledby="slateTitle">
+  <form method="dialog" id="slateForm" autocomplete="off">
+    <div class="head"><b id="slateTitle">Next take</b></div>
+    <div class="fields">
+      <label>Scene<input id="fScene" placeholder="none" maxlength="16" autocapitalize="characters" spellcheck="false"><small>Letters, digits, - and ., e.g. 12A. A new scene starts at take 1.</small></label>
+      <label>Take<input id="fTake" type="number" min="1" inputmode="numeric" placeholder="next free"><small>Empty: the next free number. One recorded today already is refused.</small></label>
+      <div class="err" id="slateErr" role="alert"></div>
+    </div>
+    <div class="foot"><span class="why" id="slateWhy"></span><button value="cancel" formnovalidate>Cancel</button><button class="go" id="slateGo" value="apply">Set</button></div>
+  </form>
+</dialog>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const pad = (n, w = 2) => String(Math.floor(n)).padStart(w, "0");
 const hms = s => `${pad(s / 3600)}:${pad(s / 60 % 60)}:${pad(s % 60)}`;
-const takeName = n => "T" + pad(n, 3);
+const takeName = n => (S && S.settings && S.settings.scene ? S.settings.scene + " " : "") + "T" + pad(n, 3);
 
 /* Frames since midnight -> label. Same rules as timecode.rs, plus drop-frame. */
 function tcFrom(frames, num, den, drop) {
@@ -331,8 +448,15 @@ function onMessage(m) {
     clock.push({ r, o: m.t - (n - r / 2) }); if (clock.length > 12) clock.shift();
     offset = clock.reduce((a, b) => b.r < a.r ? b : a).o; rtt = r;
   } else if (m.type === "ack" && waiting && m.id === waiting.id) {
-    if (!m.ok) { note = { t: "Not done", d: m.error }; waiting = null; }
+    if (!m.ok && waiting.cmd === "configure" && $("set").open) { text("setErr", m.error); waiting = null; }
+    else if (!m.ok && waiting.cmd === "set_slate" && $("slate").open) { text("slateErr", m.error); waiting = null; }
+    else if (waiting.cmd === "set_slate") { waiting = null; $("slate").close(); note = { t: m.at || "Next take set", d: "" }; }
+    else if (!m.ok) { note = { t: "Not done", d: m.error }; waiting = null; }
     else if (waiting.cmd === "mark") { lastMark = m.at; waiting = null; $("say").textContent = `Marked at ${m.at}`; }
+    else if (waiting.cmd === "configure" || waiting.cmd === "use_ltc_fps") {
+      waiting = null; if ($("set").open) $("set").close();
+      note = { t: "Settings applied", d: m.at || "" };
+    }
     draw();
   }
 }
@@ -403,7 +527,8 @@ function alertList() {
   const m = master();
   if (!m) add("tc", "No timecode", "A new take gets the recorder's own clock time.");
   else if (m.lock === "Freewheel") add("tc", "Timecode is freewheeling", "No source connected. It drifts until LTC or BLE is back.");
-  else if (S.ltc.lock !== "Locked") add("tc", "LTC lost", `Timecode now comes from ${m.device} (${m.name}).`);
+  else if (S.ltc.lock !== "Locked" && ltcOn()) add("tc", "LTC lost", `Timecode now comes from ${m.name}${m.device ? ` (${m.device})` : ""}.`);
+  if (S.fps_mismatch && S.settings) L.push({ key: "fps", t: `LTC runs at ${fpsLabel(S.fps_mismatch)} fps`, d: `The project is set to ${fpsLabel(S.settings.fps)} fps.`, act: "use_ltc_fps", actText: `Use ${fpsLabel(S.fps_mismatch)}` });
   S.dji.tx.forEach((t, i) => { if (t.battery_pct != null && t.battery_pct < 20) add("bat" + i, `${t.name}: battery ${t.battery_pct}%`, "Change it before the next take."); });
   return L;
 }
@@ -415,10 +540,13 @@ function draw() {
   $("link").classList.toggle("bad", stale);
   if (!S) { html("lost", ""); setButtons(); return; }
   text("name", S.demo ? "Wildtrack (demo)" : "Wildtrack");
+  $("openSet").hidden = !S.settings;
   text("stTake", stale ? "Last known state" : rec ? takeName(rec.take) : wait ? "Resumes as" : "Next take");
   text("stWord", stale ? (rec ? `was REC ${takeName(rec.take)}` : wait ? "was WAITING" : "was STANDBY") : rec ? "REC" : wait ? "WAITING" : "STANDBY");
-  if (!rec && !stale) text("stEl", takeName(S.next_take));
-  html("alerts", stale ? "" : alertList().map(x => `<div class="al"><div><b>${esc(x.t)}</b>${esc(x.d)}</div>${x.can ? `<button data-key="${esc(x.key)}">Got it</button>` : ""}</div>`).join(""));
+  if (!rec && !stale) text("stEl", takeName(S.next_take) + (S.take_set ? "*" : ""));
+  $("openSlate").disabled = !!(stale || rec || wait || !S.settings);
+  if ($("slate").open) lockSlate();
+  html("alerts", stale ? "" : alertList().map(x => `<div class="al"><div><b>${esc(x.t)}</b>${esc(x.d)}</div>${x.act ? `<button data-act="${esc(x.act)}">${esc(x.actText)}</button>` : x.can ? `<button data-key="${esc(x.key)}">Got it</button>` : ""}</div>`).join(""));
   if (!stale) html("lost", "");
   a.classList.toggle("busy", !stale && $("alerts").childElementCount > 1);
 
@@ -426,7 +554,7 @@ function draw() {
   $("tc").classList.toggle("free", !!(!stale && m && m.lock === "Freewheel"));
   const rate = r => r.num % r.den ? (r.num / r.den).toFixed(3).replace(/0+$/, "") : r.num / r.den;
   html("tcinfo", stale ? `<span class="src">No live timecode</span>` : !m ? `<span class="src">No source</span>${lockTag("NoSignal")}`
-    : `${lockTag(m.lock)}<span class="src">${esc(m.name)} \u00b7 ${esc(m.device)}</span><span class="fps">${rate(m.rate)} fps${m.rate_assumed ? " (assumed)" : ""}</span>`);
+    : `${lockTag(m.lock)}<span class="src">${esc(m.name)}${m.device ? ` \u00b7 ${esc(m.device)}` : ""}</span><span class="fps">${rate(m.rate)} fps${m.rate_assumed ? " (assumed)" : ""}</span>`);
 
   if ($("meters").childElementCount !== S.channels.length + 1) buildMeters();
   S.channels.forEach((c, i) => {
@@ -442,15 +570,16 @@ function draw() {
 
   html("devices", (() => {
     const d = S.dji, yes = (ok, y, n) => ok || stale ? `<span class="badge">${ok ? y : n}</span>` : `<span class="badge bad">${n}</span>`;
-    const input = (label, x) => `<div class="row"><span class="a">${label}${x.open ? ` <small>${esc(x.device)}, ${x.sample_rate / 1000} kHz</small>` : ""}</span><span class="b">${yes(x.open, "Open", "Not open")}</span></div>`;
+    const input = (label, x) => `<div class="row"><span class="a">${label}${x.open ? ` <small>${esc(((S.settings || {}).labels || {}).inputs?.[x.device] || x.device)}, ${x.sample_rate / 1000} kHz</small>` : ""}</span><span class="b">${x.open ? yes(x.receiving, "Receiving", "No audio") : yes(false, "", "Not open")}</span></div>`;
     let h = input("Audio input", S.audio_in);
-    h += `<div class="row"><span class="a">DJI receiver${d.connected ? ` <small>gain ${d.gain_db == null ? "unknown" : (d.gain_db > 0 ? "+" : "") + d.gain_db + " dB"}</small>` : ""}</span><span class="b">${d.connected ? yes(d.stereo, "Stereo", "Mono mix") : yes(false, "", "Unplugged")}</span></div>`;
+    if (d.connected) h += `<div class="row"><span class="a">DJI receiver${d.connected ? ` <small>gain ${d.gain_db == null ? "unknown" : (d.gain_db > 0 ? "+" : "") + d.gain_db + " dB"}</small>` : ""}</span><span class="b">${yes(d.stereo, "Stereo", "Mono mix")}</span></div>`;
     if (d.connected) d.tx.forEach((t, i) => h += `<div class="row"><span class="a">TX${i + 1} ${esc(t.name)}</span><span class="b">${t.battery_pct == null ? "" : `<span class="bat"><i style="width:${+t.battery_pct}%"></i></span>${+t.battery_pct}% `}${t.link ? "" : yes(false, "", "No radio link")}</span></div>`);
     if (S.channels.some(c => c.ltc)) h += input("LTC input", S.mic_in);
-    h += `<div class="row"><span class="a">UltraSync BLUE<span class="led${S.ble_link.blink ? " on" : ""}" title="LED of the BLUE"></span>${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
+    h += `<div class="row"><span class="a">${esc(S.ble.device || "BLE timecode")}<span class="led${S.ble_link.blink ? " on" : ""}" title="LED of the BLUE"></span>${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
     return h;
   })());
   setButtons();
+  if ($("set").open) { lists(); lockSettings(); }
 }
 function drawSources() {
   const off = S.ltc_ble_offset_ms;
@@ -530,7 +659,8 @@ function frame() {
       for (const k of [0, 1]) v[k] = c[k] > v[k] ? c[k] : v[k] + (c[k] - v[k]) * 0.25;   // fast up, soft down
       const w = db => Math.min(1, Math.max(0, (db - FLOOR) / -FLOOR));
       const [p, r, , h] = bar.children;
-      r.style.transform = `scaleX(${w(v[0])})`; p.style.transform = `scaleX(${w(v[1])})`;
+      const shut = x => `inset(0 ${(100 - w(x) * 100).toFixed(2)}% 0 0)`;
+      r.style.clipPath = shut(v[0]); p.style.clipPath = shut(v[1]);
       h.style.left = `calc(${w(c[2]) * 100}% - ${w(c[2]) * 7}px)`; h.style.opacity = c[2] <= FLOOR ? 0 : 1; h.classList.toggle("over", c[2] >= -6);
       $("ch" + i).classList.toggle("clipped", !!c[3]);
     });
@@ -620,12 +750,14 @@ $("rec").addEventListener("click", () => {                   // no pointer or ke
 $("mark").addEventListener("click", () => command("mark"));
 const recKey = e => (e.key === "r" || e.key === "R") ? !e.ctrlKey && !e.metaKey && !e.altKey : (e.key === " " || e.key === "Enter") && document.activeElement === $("rec");
 addEventListener("keydown", e => {
+  if ($("set").open) return;                                 // typing in the settings
   if (recKey(e)) { e.preventDefault(); if (e.repeat) return; if (recording()) beginHold(); else command("start_record"); }
   else if ((e.key === "m" || e.key === "M") && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) command("mark");
 });
 addEventListener("keyup", e => { if (recKey(e)) { e.preventDefault(); cancelHold(true); } });
 addEventListener("blur", () => cancelHold());
 $("alerts").addEventListener("click", e => {
+  if (e.target.dataset.act) { command(e.target.dataset.act); return; }
   const k = e.target.dataset.key; if (!k) return;
   if (k === "note") note = null; else dismissed.add(k);
   draw();
@@ -639,12 +771,161 @@ document.addEventListener("visibilitychange", () => {
   if (live) { ping(); setTimeout(ping, 200); setTimeout(ping, 500); } else retryAt = 0;
 });
 
+/* ---------- settings ---------- */
+/* LTC is off when the settings name no LTC channel; unknown settings: on. */
+const ltcOn = () => !S.settings || S.settings.ltc_channel != null || S.settings.ltc_device != null;
+const fpsLabel = k => k.endsWith("df") ? k.slice(0, -2) + " DF" : k;
+const opts = (list, keep) => [...new Set([...list, ...(keep ? [keep] : [])])].map(v => `<option value="${esc(v)}"></option>`).join("");
+function fillSettings() {
+  const c = S.settings;
+  $("fFps").innerHTML = S.fps_options.map(k => `<option value="${esc(k)}">${esc(fpsLabel(k))}</option>`).join("");
+  $("fFps").value = c.fps;
+  $("fCh").value = (c.channels || []).join(",");
+  $("fLtcCh").value = c.ltc_channel || ""; $("fBuf").value = c.buffer || "";
+  ports(true);
+  $("fBle").checked = c.ble; $("fBleDev").value = c.ble_device || ""; $("fBleLay").value = c.ble_layout || "";
+  $("fDirs").value = c.rec_dirs.join("\n"); $("fFmt").value = c.format; $("fProj").value = c.project || ""; $("fTape").value = c.tape || "";
+  text("setErr", ""); lists(); lockSettings();
+}
+function lists() {
+  html("lBle", opts(S.ble_seen)); ports(false);
+}
+/* The ports: those found, plus those the settings name that are not there now.
+   Rebuilt only when that list changes, keeping what is being typed. */
+let portKey = "";
+function ports(fromSettings) {
+  const c = S.settings, lab = c.labels || {}, cur = fromSettings ? null : readPorts();
+  const inL = cur ? cur.labels.inputs : { ...(lab.inputs || {}) }, outL = cur ? cur.labels.outputs : { ...(lab.outputs || {}) };
+  const uniq = a => [...new Set(a.filter(Boolean))];
+  const ins = uniq([...S.audio_inputs, ...Object.keys(inL), c.audio_device, c.ltc_device]);
+  const outs = uniq([...S.audio_outputs, ...Object.keys(outL)]);
+  const key = JSON.stringify([ins, outs]);
+  if (!fromSettings && key === portKey) return;
+  portKey = key;
+  const rec = cur ? cur.rec : c.audio_device || "";
+  const ltc = cur ? cur.ltc : c.ltc_device || (c.ltc_channel ? c.audio_device || "" : null);
+  const gone = n => n && !S.audio_inputs.includes(n) ? " <small>(not connected)</small>" : "";
+  const row = (n, title) => `<div class="port" data-n="${esc(n)}"><div class="pn">${title}</div>`
+    + (n ? `<input class="pd" placeholder="Description" value="${esc(inL[n] || "")}" aria-label="Description of ${esc(n)}">` : `<span class="none">The system's default input</span>`)
+    + `<label><input type="radio" name="pRec" value="${esc(n)}"${n === rec ? " checked" : ""}>Record</label>`
+    + `<label><input type="checkbox" class="pLtc"${n === ltc ? " checked" : ""}>LTC</label></div>`;
+  $("pIn").innerHTML = row("", "<b>Default</b>") + ins.map(n => row(n, `<b>${esc(n)}</b>${gone(n)}`)).join("");
+  $("pOut").innerHTML = outs.length ? outs.map(n => `<div class="port out" data-n="${esc(n)}"><div class="pn"><b>${esc(n)}</b>${S.audio_outputs.includes(n) ? "" : " <small>(not connected)</small>"}</div>`
+    + `<input class="pd" placeholder="Description" value="${esc(outL[n] || "")}" aria-label="Description of ${esc(n)}"></div>`).join("")
+    : `<span class="none">None found.</span>`;
+  $("pIn").querySelectorAll(".pLtc").forEach(b => b.addEventListener("change", () => {
+    if (b.checked) $("pIn").querySelectorAll(".pLtc").forEach(o => { if (o !== b) o.checked = false; });
+  }));
+}
+function readPorts() {
+  const labels = { inputs: {}, outputs: {} };
+  for (const [box, map] of [["pIn", labels.inputs], ["pOut", labels.outputs]])
+    $(box).querySelectorAll(".port").forEach(r => { const d = r.querySelector(".pd"); if (d && d.value.trim()) map[r.dataset.n] = d.value.trim(); });
+  const r = $("pIn").querySelector("input[name=pRec]:checked"), l = $("pIn").querySelector(".pLtc:checked");
+  return { rec: r ? r.value : "", ltc: l ? l.closest(".port").dataset.n : null, labels };
+}
+function lockSettings() {
+  const busy = !!(S.recording || S.rec_waiting), why = stale() ? "No connection to the recorder." : busy ? "Stop recording to change settings." : "";
+  text("setWhy", why); $("setGo").disabled = !!why;
+}
+function readSettings() {
+  const v = id => $(id).value.trim(), opt = id => v(id) || null, num = id => v(id) === "" ? null : Number(v(id));
+  const chans = v("fCh") === "" ? [] : v("fCh").split(/[ ,]+/).filter(Boolean).map(Number);
+  const p = readPorts();
+  if (p.ltc === "" && p.rec !== "") throw new Error("LTC: tick it at an input by name, or record from the default input.");
+  return {
+    fps: $("fFps").value, audio_device: p.rec || null, ltc_device: p.ltc === null || p.ltc === p.rec ? null : p.ltc,
+    ltc_channel: p.ltc === null ? null : num("fLtcCh") || 1, labels: p.labels,
+    buffer: num("fBuf"), channels: chans, rec_dirs: $("fDirs").value.split("\n").map(x => x.trim()).filter(Boolean),
+    scene: S.settings.scene || null, project: opt("fProj"), tape: opt("fTape"),
+    format: $("fFmt").value, ble: $("fBle").checked, ble_device: opt("fBleDev"), ble_layout: opt("fBleLay"),
+  };
+}
+$("openSet").addEventListener("click", () => {
+  if (!S || !S.settings) return;
+  send({ cmd: "list_devices", id: nextId++ });
+  fillSettings(); $("set").showModal();
+});
+$("setForm").addEventListener("submit", e => {
+  if (e.submitter && e.submitter.value === "apply") {
+    e.preventDefault();
+    let s;
+    try { s = readSettings(); } catch (err) { text("setErr", err.message); return; }
+    if (s.channels.some(n => !Number.isInteger(n) || n < 1)) { text("setErr", "Channels: whole numbers from 1, e.g. 1,2"); return; }
+    text("setErr", ""); command("configure", { settings: s });
+  }
+});
+
+/* ---------- files: list, download, delete ---------- */
+const size = b => b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " kB";
+const fileUrl = (i, f) => `/files/${i}/${encodeURIComponent(f.day)}/${encodeURIComponent(f.name)}`;
+const fileLabel = f => f.take == null ? f.name : (f.scene ? f.scene + " " : "") + "T" + pad(f.take, 3);
+async function loadFiles() {
+  text("filesWhy", "Loading\u2026"); text("filesSum", "");
+  let r;
+  try { r = await fetch("/files", { cache: "no-store" }); } catch { text("filesWhy", "No connection to the recorder."); return; }
+  if (!r.ok) { text("filesWhy", r.status === 401 ? "Signed out: reload the page." : await r.text()); $("filesList").innerHTML = ""; return; }
+  const { dests } = await r.json();
+  let h = "", n = 0, bytes = 0;
+  dests.forEach((d, i) => {
+    const total = d.files.reduce((a, f) => a + f.bytes, 0); n += d.files.length; bytes += total;
+    h += `<h3>${esc(d.dir)} <small>${d.error ? esc(d.error) : `${d.files.length} takes, ${size(total)}`}</small></h3>`;
+    let day = "";
+    for (const f of d.files) {
+      if (f.day !== day) {
+        day = f.day;
+        const ofDay = d.files.filter(x => x.day === day);
+        h += `<div class="day"><span>${esc(day)} <small>${ofDay.length} takes, ${size(ofDay.reduce((a, x) => a + x.bytes, 0))}</small></span>`
+          + `<a class="fbtn" href="/zip/${i}/${encodeURIComponent(day)}" download="wildtrack-${esc(day)}.zip">Download day (zip)</a></div>`;
+      }
+      const meta = [f.start && "starts " + f.start, f.secs != null ? hms(f.secs) : "length unknown", size(f.bytes)].filter(Boolean).join(" \u00b7 ");
+      h += `<div class="frow"><div class="fn"><b>${esc(fileLabel(f))}</b> <small>${esc(f.name)}</small></div><div class="fm">${meta}</div>`
+        + `<a class="fbtn" href="${fileUrl(i, f)}" download="${esc(f.name)}">Download</a>`
+        + `<button type="button" class="fbtn del" data-url="${fileUrl(i, f)}" data-what="${esc(fileLabel(f) + " (" + f.name + ")")}">Delete</button></div>`;
+    }
+    if (!d.error && !d.files.length) h += `<p class="none">No takes yet.</p>`;
+  });
+  $("filesList").innerHTML = h || `<p class="none">No recording destination set.</p>`;
+  text("filesSum", `${n} takes, ${size(bytes)}`); text("filesWhy", "");
+}
+$("openFiles").addEventListener("click", () => { $("files").showModal(); loadFiles(); });
+$("filesReload").addEventListener("click", loadFiles);
+$("filesList").addEventListener("click", async e => {
+  const b = e.target.closest(".del");
+  if (!b || !confirm(`Delete ${b.dataset.what}? This cannot be undone.`)) return;
+  b.disabled = true;
+  let r;
+  try { r = await fetch(b.dataset.url, { method: "DELETE" }); } catch { text("filesWhy", "No connection to the recorder."); b.disabled = false; return; }
+  if (!r.ok) { text("filesWhy", await r.text() || "Not deleted."); b.disabled = false; return; }
+  loadFiles();
+});
+
+/* ---------- scene and take ---------- */
+function lockSlate() {
+  const busy = !!(S.recording || S.rec_waiting), why = stale() ? "No connection to the recorder." : busy ? "Stop recording first." : "";
+  text("slateWhy", why); $("slateGo").disabled = !!why;
+}
+$("openSlate").addEventListener("click", () => {
+  if (!S || !S.settings) return;
+  $("fScene").value = S.settings.scene || ""; $("fTake").value = S.take_set ? S.next_take : "";
+  text("slateErr", ""); lockSlate(); $("slate").showModal(); $("fScene").focus();
+});
+$("slateForm").addEventListener("submit", e => {
+  if (e.submitter && e.submitter.value === "apply") {
+    e.preventDefault();
+    const scene = $("fScene").value.trim(), take = $("fTake").value.trim();
+    if (scene && !/^[A-Za-z0-9][A-Za-z0-9.-]{0,15}$/.test(scene)) { text("slateErr", "Scene: letters, digits, - and . only, up to 16, e.g. 12A"); return; }
+    if (take && !(Number.isInteger(+take) && +take >= 1)) { text("slateErr", "Take: a whole number from 1"); return; }
+    text("slateErr", ""); command("set_slate", { scene: scene || null, take: take ? +take : null });
+  }
+});
+
 /* ---------- theme: follows the device until changed ---------- */
 const root = document.documentElement;
-function setTheme(t) { root.dataset.theme = t; $("theme").textContent = t === "sun" ? "Night" : "Sun"; $("theme").setAttribute("aria-label", `Switch to ${t === "sun" ? "night" : "sun"} colours`); }
-let saved = null; try { saved = localStorage.getItem("wt-theme"); } catch {}
-setTheme(saved || (matchMedia("(prefers-color-scheme: light)").matches ? "sun" : "night"));
-$("theme").addEventListener("click", () => { const t = root.dataset.theme === "sun" ? "night" : "sun"; setTheme(t); try { localStorage.setItem("wt-theme", t); } catch {} });
+function setTheme(t) { root.dataset.theme = t; const other = t === "light" ? "dark" : "light"; $("theme").textContent = other === "light" ? "Light" : "Dark"; $("theme").setAttribute("aria-label", `Switch to ${other} mode`); }
+let saved = null; try { saved = { sun: "light", night: "dark" }[localStorage.getItem("wt-theme")] || localStorage.getItem("wt-theme"); } catch {}
+setTheme(saved === "light" || saved === "dark" ? saved : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+$("theme").addEventListener("click", () => { const t = root.dataset.theme === "light" ? "dark" : "light"; setTheme(t); try { localStorage.setItem("wt-theme", t); } catch {} });
 
 draw(); connect(); setInterval(ping, 5000); requestAnimationFrame(frame);
 </script>

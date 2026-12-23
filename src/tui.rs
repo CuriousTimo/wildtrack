@@ -14,8 +14,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::state::{ChannelMeter, Command, DestState, Fault, Level, Snapshot, Source, TcLock};
+use crate::recorder::take_label;
+use crate::state::{ChannelMeter, Command, DestState, Fault, Level, MicInStatus, Snapshot, Source, TcLock};
 use crate::timecode::Timecode;
+use crate::tui_settings::{Form, Outcome, Slate, SlateOutcome};
 
 const FRAME_TIME: Duration = Duration::from_millis(40);
 const MIN_W: u16 = 80;
@@ -140,6 +142,8 @@ fn event_loop(
     note: Option<&str>,
 ) -> io::Result<Exit> {
     let mut next_frame = Instant::now();
+    let mut form: Option<Form> = None;
+    let mut slate: Option<Slate> = None;
     loop {
         if signals.quit.load(Ordering::Relaxed) {
             return Ok(Exit::Quit);
@@ -148,7 +152,18 @@ fn event_loop(
             return Ok(Exit::TerminalLost);
         }
         let snap = source.snapshot();
-        terminal.draw(|f| draw(f, snap, note))?;
+        if let Some(form) = form.as_mut() {
+            form.sync(snap);
+        }
+        terminal.draw(|f| {
+            draw(f, snap, note);
+            if let Some(form) = &form {
+                form.draw(f, snap);
+            }
+            if let Some(slate) = &slate {
+                slate.draw(f, snap);
+            }
+        })?;
 
         next_frame = (next_frame + FRAME_TIME).max(Instant::now());
         loop {
@@ -170,7 +185,42 @@ fn event_loop(
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 return Ok(Exit::Quit);
             }
+            if let Some(open) = form.as_mut() {
+                let snap = source.snapshot().clone();
+                match open.key(key, &snap) {
+                    Outcome::Stay => {}
+                    Outcome::Close => form = None,
+                    Outcome::Apply(settings) => match source.command(Command::Configure(settings)) {
+                        Ok(_) => form = None,
+                        Err(e) => open.error = Some(e),
+                    },
+                }
+                continue;
+            }
+            if let Some(open) = slate.as_mut() {
+                match open.key(key) {
+                    SlateOutcome::Stay => {}
+                    SlateOutcome::Close => slate = None,
+                    SlateOutcome::Apply { scene, take } => match source.command(Command::SetSlate { scene, take }) {
+                        Ok(_) => slate = None,
+                        Err(e) => open.error = Some(e),
+                    },
+                }
+                continue;
+            }
             let cmd = match key.code {
+                KeyCode::Char('t') => {
+                    slate = Some(Slate::new(source.snapshot()));
+                    continue;
+                }
+                KeyCode::Char('s') => {
+                    if let Some(settings) = source.snapshot().settings.clone() {
+                        let _ = source.command(Command::ListDevices);
+                        form = Some(Form::new(&settings));
+                    }
+                    continue;
+                }
+                KeyCode::Char('f') => Command::UseLtcFps,
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(Exit::Quit),
                 KeyCode::Char('r') | KeyCode::Char(' ') => Command::ToggleRecord,
                 KeyCode::Char('m') => Command::Mark,
@@ -227,8 +277,8 @@ fn state_span(s: &Snapshot) -> Span<'static> {
         ),
         Some(rec) => Span::styled(
             format!(
-                " ● REC T{:03}  {} {}",
-                rec.take,
+                " ● REC {}  {} {}",
+                take_label(s.settings.as_ref().and_then(|c| c.scene.as_deref()), rec.take),
                 hms(rec.started.elapsed().as_secs()),
                 if rec.holes { "· AUDIO LOST " } else { "" }
             ),
@@ -244,7 +294,10 @@ fn state_span(s: &Snapshot) -> Span<'static> {
             Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
         ),
         None => {
-            Span::styled(format!(" STBY  next T{:03} ", s.next_take), Style::new().fg(Color::Black).bg(Color::Gray))
+            let scene = s.settings.as_ref().and_then(|c| c.scene.as_deref());
+            let set = if s.take_set { " (set)" } else { "" };
+            let text = format!(" STBY  next {}{set} ", take_label(scene, s.next_take));
+            Span::styled(text, Style::new().fg(Color::Black).bg(Color::Gray))
         }
     }
 }
@@ -306,7 +359,7 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
             Span::raw(src.timecode.map_or("--:--:--:--".into(), |t| t.to_string())),
             Span::raw(format!("{}{}", src.rate.label(), if src.rate_assumed { "?" } else { "" })),
             Span::styled(src.lock.label(), Style::new().fg(lock_color(src.lock)).add_modifier(Modifier::BOLD)),
-            Span::styled(src.device, dim()),
+            Span::styled(src.device.as_str(), dim()),
         ])
     });
     let offset = match s.ltc_ble_offset_ms {
@@ -389,35 +442,49 @@ fn scale_line(bar_w: usize) -> Line<'static> {
 
 fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
     let d = &s.dji;
-    let mut lines = vec![Line::from(vec![
-        Span::raw("DJI RX     "),
-        dot(d.connected),
-        Span::raw(if d.connected { " attached  " } else { " detached  " }),
-        Span::styled(
-            if d.stereo { "Stereo" } else { "Mono  " },
-            Style::new().fg(if d.stereo { Color::Green } else { Color::Yellow }),
-        ),
-        Span::raw(match d.gain_db {
-            Some(g) => format!("  gain {g:+} dB"),
-            None => "  gain ?".to_string(),
-        }),
-    ])];
-    for (i, tx) in d.tx.iter().enumerate() {
-        let mut spans = vec![Span::raw(format!("  TX{} {:<13}", i + 1, tx.name))];
-        spans.extend(battery(tx.battery_pct));
-        spans.push(Span::raw("  "));
-        spans.push(if tx.link {
-            Span::styled("RF ok", Style::new().fg(Color::Green))
-        } else {
-            Span::styled("no RF", Style::new().fg(Color::Red))
-        });
-        lines.push(Line::from(spans));
+    let labels = s.settings.as_ref().map(|c| &c.labels.inputs);
+    let input = |title: &str, x: &MicInStatus| {
+        let (text, color) = match (x.open, x.receiving) {
+            (true, true) => ("receiving", Color::Green),
+            (true, false) => ("no audio", Color::Yellow),
+            (false, _) => ("not open", Color::Red),
+        };
+        let mut spans = vec![Span::raw(format!("{title:<11}")), Span::styled("●", Style::new().fg(color))];
+        spans.push(Span::raw(format!(" {text}")));
+        if x.open {
+            let name = labels.and_then(|l| l.get(&x.device)).unwrap_or(&x.device);
+            spans.push(Span::styled(format!(" · {name} · {} kHz", x.sample_rate / 1000), dim()));
+        }
+        Line::from(spans)
+    };
+    let mut lines = vec![input("Audio in", &s.audio_in)];
+    if d.connected {
+        lines.push(Line::from(vec![
+            Span::raw("DJI RX     "),
+            Span::styled(
+                if d.stereo { "Stereo" } else { "Mono  " },
+                Style::new().fg(if d.stereo { Color::Green } else { Color::Yellow }),
+            ),
+            Span::raw(match d.gain_db {
+                Some(g) => format!("  gain {g:+} dB"),
+                None => "  gain ?".to_string(),
+            }),
+        ]));
+        for (i, tx) in d.tx.iter().enumerate() {
+            let mut spans = vec![Span::raw(format!("  TX{} {:<13}", i + 1, tx.name))];
+            spans.extend(battery(tx.battery_pct));
+            spans.push(Span::raw("  "));
+            spans.push(if tx.link {
+                Span::styled("RF ok", Style::new().fg(Color::Green))
+            } else {
+                Span::styled("no RF", Style::new().fg(Color::Red))
+            });
+            lines.push(Line::from(spans));
+        }
     }
-    lines.push(Line::from(vec![
-        Span::raw("Mic in     "),
-        dot(s.mic_in.open),
-        Span::raw(format!(" {} · {} kHz", s.mic_in.device, s.mic_in.sample_rate / 1000)),
-    ]));
+    if s.channels.iter().any(|c| c.ltc) {
+        lines.push(input("LTC in", &s.mic_in));
+    }
     let ble = &s.ble_link;
     let ble_text = match (ble.connected, ble.rssi_dbm) {
         (true, Some(rssi)) => format!(" connected · RSSI {rssi} dBm"),
@@ -429,7 +496,8 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
     } else {
         Span::styled(" ◦", Style::new().fg(Color::DarkGray))
     };
-    lines.push(Line::from(vec![Span::raw("UltraSync  "), dot(ble.connected), led, Span::raw(ble_text)]));
+    let ble_name = if s.ble.device.is_empty() { "BLE" } else { s.ble.device.as_str() };
+    lines.push(Line::from(vec![Span::raw(format!("{ble_name}  ")), dot(ble.connected), led, Span::raw(ble_text)]));
     for dest in &s.destinations {
         let (mark, color) = match dest.state {
             DestState::Ready => ("●", Color::Green),
@@ -501,15 +569,32 @@ fn draw_events(f: &mut Frame, area: Rect, s: &Snapshot) {
 
 fn draw_footer(f: &mut Frame, area: Rect, s: &Snapshot, note: Option<&str>) {
     let key = |k: &'static str| Span::styled(k, Style::new().fg(Color::Black).bg(Color::Gray));
-    let mut spans =
-        vec![key(" q "), Span::raw(" quit  "), key(" r "), Span::raw(" rec/stop  "), key(" m "), Span::raw(" mark")];
-    // The note goes first when the line is too short for both.
+    // The note goes first when the line is too short for both; the keys
+    // then lose their names, but for REC.
     let note_w = note.map_or(0, |n| n.chars().count() as u16 + 1).min(area.width);
+    let compact = note.is_some() && area.width.saturating_sub(note_w) < 78;
+    let name = |text: &'static str| Span::raw(if compact { " " } else { text });
+    let mut spans = vec![key(" q "), name(" quit  "), key(" r "), Span::raw(" rec/stop  "), key(" m "), name(" mark")];
+    if s.settings.is_some() {
+        spans.extend([Span::raw("  "), key(" t "), name(" take  "), key(" s "), name(" settings")]);
+    }
+    // LTC at another rate than the project: hard to miss, one key to fix.
+    if let (Some(seen), Some(set)) = (&s.fps_mismatch, &s.settings) {
+        let label = |k: &str| crate::settings::ProjectRate::parse(k).map_or(k.to_string(), |r| r.label());
+        let warn = Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+        spans.extend([
+            Span::raw("  "),
+            Span::styled(format!(" LTC {} fps, project {} ", label(seen), label(&set.fps)), warn),
+            Span::raw(" "),
+            key(" f "),
+            Span::raw(" use LTC fps"),
+        ]);
+    }
     let [area, note_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(note_w)]).areas(area);
     if let Some(note) = note {
         f.render_widget(Paragraph::new(Span::styled(note, dim())).alignment(Alignment::Right), note_area);
     }
-    if s.demo && note.is_some() && area.width < 78 {
+    if s.demo && compact {
         spans.extend([Span::styled("   simulate: ", dim()), key(" l "), key(" b "), key(" u ")]);
     } else if s.demo {
         spans.extend([
@@ -740,19 +825,16 @@ mod tests {
     #[test]
     #[ignore]
     fn print_live_screen() {
-        use crate::capture::CaptureConfig;
         use crate::live::{Live, LiveConfig, starting_snapshot};
         let config = LiveConfig {
-            audio: CaptureConfig {
-                device: std::env::var("WILDTRACK_AUDIO").ok(),
-                buffer_frames: Some(128),
+            settings: crate::settings::Settings {
+                audio_device: std::env::var("WILDTRACK_AUDIO").ok(),
+                buffer: Some(128),
+                ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
+                rec_dirs: vec![std::env::temp_dir()],
                 ..Default::default()
             },
-            ltc_device: None,
-            ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
-            rec_dirs: vec![std::env::temp_dir()],
-            format: Default::default(),
-            ble: None,
+            save_to: None,
             notes: Vec::new(),
         };
         let mut live = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot(), None).unwrap();

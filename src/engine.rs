@@ -165,17 +165,22 @@ fn handle(core: &mut impl Source, request: Request) {
     };
     // A command that had to wait is not carried out: a late STOP could hit
     // something other than what the user saw.
+    let what = match &cmd {
+        Command::StartRecord => "REC".to_string(),
+        Command::StopRecord { take } => format!("STOP T{take:03}"),
+        Command::Mark => "MARK".to_string(),
+        Command::Configure(_) => "Settings".to_string(),
+        Command::UseLtcFps => "Use the LTC frame rate".to_string(),
+        Command::SetSlate { .. } => "Scene and take".to_string(),
+        other => format!("{other:?}"),
+    };
+    // Looking for devices changes nothing: not worth an event.
+    let from = from.filter(|_| cmd != Command::ListDevices);
     let answer = match sent.elapsed() > COMMAND_MAX_AGE {
         true => Err("The recorder was busy. Nothing was done.".to_string()),
         false => core.command(cmd),
     };
     if let Some(from) = from {
-        let what = match cmd {
-            Command::StartRecord => "REC".to_string(),
-            Command::StopRecord { take } => format!("STOP T{take:03}"),
-            Command::Mark => "MARK".to_string(),
-            other => format!("{other:?}"),
-        };
         match &answer {
             Ok(_) => core.note(Level::Info, format!("{what} came from {from}")),
             Err(why) => core.note(Level::Warn, format!("{what} from {from} refused: {why}")),
