@@ -37,7 +37,7 @@ Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The
 wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128 --rec-dir /media/sd
 ```
 
-This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. BLE (D8) is not in yet.
+This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. `--ble` connects to the UltraSync BLUE, but its timecode cannot be decoded until the byte layout is captured (D7).
 
 **Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time.
 

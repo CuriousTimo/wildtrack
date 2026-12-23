@@ -15,8 +15,9 @@ use futures_util::StreamExt;
 use uuid::Uuid;
 
 /// From the neoguerrero build notes (to be verified).
-const ULTRASYNC_SERVICE: Uuid = Uuid::from_u128(0x9383b854_8bee_11e7_bb31_be2e44b06b34);
-const FRAME_COUNT_CONFIG: Uuid = Uuid::from_u128(0x9383b110_8bee_11e7_bb79_be2e44b06b34);
+pub const ULTRASYNC_SERVICE: Uuid = Uuid::from_u128(0x9383b854_8bee_11e7_bb31_be2e44b06b34);
+pub const FRAME_COUNT_CONFIG: Uuid = Uuid::from_u128(0x9383b110_8bee_11e7_bb79_be2e44b06b34);
+pub const PRIMARY_TC: Uuid = Uuid::from_u128(0x9383b110_8bee_11e7_bb31_be2e44b06b34);
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -24,7 +25,7 @@ fn runtime() -> Res<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?)
 }
 
-async fn adapter() -> Res<Adapter> {
+pub async fn adapter() -> Res<Adapter> {
     let manager = Manager::new().await?;
     let adapter = manager.adapters().await?.into_iter().next().ok_or("no Bluetooth adapter found")?;
     Ok(adapter)
@@ -174,7 +175,7 @@ fn props_text(p: CharPropFlags) -> String {
     names.iter().filter(|(f, _)| p.contains(*f)).map(|(_, n)| *n).collect::<Vec<_>>().join(",")
 }
 
-fn hex(data: &[u8]) -> String {
+pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 

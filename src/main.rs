@@ -1,4 +1,5 @@
 mod ble_explore;
+mod ble_tc;
 mod capture;
 mod commands;
 mod demo;
@@ -53,6 +54,19 @@ struct Cli {
     /// deliver 32-bit float; with 24-bit inputs it only makes files larger.
     #[arg(long, value_enum, default_value_t)]
     format: recorder::SampleFormat,
+
+    /// Receive BLE timecode from the UltraSync BLUE.
+    #[arg(long)]
+    ble: bool,
+
+    /// BLE device, part of its name or id; the first UltraSync if omitted. Implies --ble.
+    #[arg(long)]
+    ble_device: Option<String>,
+
+    /// Where the timecode sits in a BLE notification (unknown until captured):
+    /// h=0,m=1,s=2,f=3[,bcd][,fps=25][,df][,lat=ms]. Implies --ble.
+    #[arg(long, value_parser = ble_tc::Layout::parse)]
+    ble_layout: Option<ble_tc::Layout>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -159,6 +173,8 @@ fn main() -> ExitCode {
                 ltc_channel,
                 rec_dirs: cli.rec_dirs,
                 format: cli.format,
+                ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some())
+                    .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
             });
             tui::run(&mut live).map(|()| true).map_err(Into::into)
         }

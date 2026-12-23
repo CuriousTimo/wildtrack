@@ -504,6 +504,7 @@ mod tests {
             ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
             rec_dirs: vec![std::env::temp_dir()],
             format: Default::default(),
+            ble: None,
         });
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

@@ -12,6 +12,11 @@ pub struct FrameRate {
 impl FrameRate {
     pub const FPS_25: Self = Self { num: 25, den: 1 };
 
+    /// Real frames per second.
+    pub fn fps(&self) -> f64 {
+        f64::from(self.num) / f64::from(self.den)
+    }
+
     /// Integer frames per timecode second (24000/1001 -> 24).
     pub fn nominal(&self) -> u32 {
         self.num.div_ceil(self.den)

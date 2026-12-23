@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
+use crate::ble_explore::hex;
+use crate::ble_tc::{self, BleClock, BleConfig, BleUpdate, Jam, Layout};
 use crate::capture::{self, Capture, CaptureConfig};
 use crate::dji::{self, DjiControl, DjiEvent};
 use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
@@ -44,6 +46,8 @@ pub struct LiveConfig {
     /// goes to all of them at once; one failing does not stop the others.
     pub rec_dirs: Vec<PathBuf>,
     pub format: SampleFormat,
+    /// BLE timecode; `None` disables it.
+    pub ble: Option<BleConfig>,
 }
 
 /// A take being written to one or more destinations.
@@ -61,6 +65,7 @@ pub struct Live {
     meters: Vec<Meter>,
     ltc_meter: Meter,
     ltc: Option<LtcState>,
+    ble: Option<BleState>,
     dji_rx: mpsc::Receiver<DjiUpdate>,
     last_tick: Instant,
     rec_dirs: Vec<PathBuf>,
@@ -97,7 +102,9 @@ impl Live {
         if ltc.is_none() {
             snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
         }
-        snap.push_event(Level::Info, "BLE timecode is not implemented yet (D8)");
+        if cfg.ble.is_none() {
+            snap.push_event(Level::Info, "BLE timecode disabled (use --ble)");
+        }
         snap.rec_format = cfg.format.label();
         snap.rec_dir = match cfg.rec_dirs.as_slice() {
             [one] => one.display().to_string(),
@@ -115,6 +122,7 @@ impl Live {
             meters: (0..2).map(|_| Meter::default()).collect(),
             ltc_meter: Meter::default(),
             ltc,
+            ble: cfg.ble.map(BleState::new),
             dji_rx,
             last_tick: Instant::now(),
             dest_free: vec![None; cfg.rec_dirs.len()],
@@ -129,7 +137,7 @@ impl Live {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
-        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, take, rec_dirs, .. } = self;
+        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, ble, dji_rx, take, rec_dirs, .. } = self;
 
         // (Re)open streams; reset what depends on their format.
         if let Some((rate, ch)) = audio.service(now, snap) {
@@ -249,6 +257,21 @@ impl Live {
             snap.ltc.timecode = timecode;
             snap.ltc.rate = rate;
         }
+        if let Some(b) = ble.as_mut() {
+            b.drain(snap);
+            if let Some(clock) = &b.clock {
+                (snap.ble.lock, snap.ble.timecode) = clock.now(now);
+                snap.ble.rate = clock.rate();
+            }
+        }
+        // Only between two live sources; a freewheeling one says nothing about sync.
+        snap.ltc_ble_offset_ms = if snap.ltc.lock == TcLock::Locked && snap.ble.lock == TcLock::Locked {
+            let a = ltc.as_mut().and_then(|l| l.frames_now(now)).map(|(f, rate, _)| f / rate.fps());
+            let b = ble.as_ref().and_then(|b| b.frames_now(now)).map(|(f, rate, _)| f / rate.fps());
+            a.zip(b).map(|(a, b)| offset_ms(a, b))
+        } else {
+            None
+        };
 
         if now >= self.next_storage_poll {
             self.next_storage_poll = now + STORAGE_POLL;
@@ -304,8 +327,13 @@ impl Live {
         let started = Local::now();
         let take = recorder::next_take_all(&self.rec_dirs, started);
 
-        // Stamp: LTC (locked or freewheeling), else the system clock.
-        let stamp = self.ltc.as_mut().and_then(|l| l.frames_now(Instant::now()));
+        // Stamp in the order of the UI's master: a locked source (LTC first),
+        // then a freewheeling one, else the system clock.
+        let now = Instant::now();
+        let ltc = self.ltc.as_mut().and_then(|l| l.frames_now(now));
+        let ble = self.ble.as_ref().and_then(|b| b.frames_now(now));
+        let ble_first = self.snap.ltc.lock != TcLock::Locked && self.snap.ble.lock == TcLock::Locked;
+        let stamp = if ble_first { ble.or(ltc) } else { ltc.or(ble) };
         let (time_reference, rate, tc_text) = match stamp {
             Some((frames, rate, drop)) => (
                 recorder::time_reference(frames, rate, sample_rate),
@@ -625,9 +653,108 @@ impl LtcState {
     }
 }
 
+/// LTC minus BLE in ms, both in seconds since midnight, across midnight too.
+fn offset_ms(ltc: f64, ble: f64) -> f32 {
+    const DAY: f64 = 86_400.0;
+    (((ltc - ble + DAY / 2.0).rem_euclid(DAY) - DAY / 2.0) * 1000.0) as f32
+}
+
+/// BLE timecode: the client thread's messages and the clock they jam.
+struct BleState {
+    rx: mpsc::Receiver<BleUpdate>,
+    layout: Option<Layout>,
+    clock: Option<BleClock>,
+    packets: u64,
+    undecodable: u64,
+}
+
+impl BleState {
+    fn new(cfg: BleConfig) -> Self {
+        Self::with_receiver(ble_tc::spawn(cfg.target), cfg.layout)
+    }
+
+    fn with_receiver(rx: mpsc::Receiver<BleUpdate>, layout: Option<Layout>) -> Self {
+        Self { rx, clock: layout.as_ref().map(BleClock::new), layout, packets: 0, undecodable: 0 }
+    }
+
+    fn drain(&mut self, snap: &mut Snapshot) {
+        while let Ok(update) = self.rx.try_recv() {
+            match update {
+                BleUpdate::Event(level, text) => snap.push_event(level, text),
+                BleUpdate::Link { connected, rssi_dbm } => {
+                    snap.ble_link = BleLink { connected, rssi_dbm };
+                    if let Some(c) = self.clock.as_mut() {
+                        c.set_connected(connected);
+                    }
+                }
+                BleUpdate::Packet { at, data } => self.packet(at, &data, snap),
+            }
+        }
+    }
+
+    fn packet(&mut self, at: Instant, data: &[u8], snap: &mut Snapshot) {
+        self.packets += 1;
+        let (Some(layout), Some(clock)) = (&self.layout, self.clock.as_mut()) else {
+            // Show the first few raw; `wildtrack ble dump` is for real captures.
+            if self.packets <= 3 {
+                snap.push_event(Level::Info, format!("BLE packet: {}", hex(data)));
+            }
+            if self.packets == 3 {
+                snap.push_event(Level::Warn, "BLE layout unknown: capture with `ble dump`, then set --ble-layout");
+            }
+            return;
+        };
+        match layout.decode(data) {
+            Some(tc) => match clock.jam(at, tc) {
+                Jam::First => snap.push_event(Level::Info, format!("BLE timecode {tc}")),
+                Jam::Jumped(frames) => {
+                    snap.push_event(Level::Warn, format!("BLE re-jammed to {tc} ({frames:+.1} frames)"));
+                }
+                Jam::Slewed => {}
+            },
+            None => {
+                self.undecodable += 1;
+                if self.undecodable == 1 {
+                    snap.push_event(Level::Warn, format!("BLE packet does not fit --ble-layout: {}", hex(data)));
+                }
+            }
+        }
+    }
+
+    fn frames_now(&self, now: Instant) -> Option<(f64, FrameRate, bool)> {
+        let c = self.clock.as_ref()?;
+        Some((c.frames_at(now)?, c.rate(), c.drop_frame()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_is_signed_and_wraps_at_midnight() {
+        assert!((offset_ms(10.0, 9.98) - 20.0).abs() < 0.01);
+        assert!((offset_ms(0.01, 86_399.99) - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ble_packets_drive_the_clock_and_link() {
+        let (tx, rx) = mpsc::channel();
+        let mut ble = BleState::with_receiver(rx, Some(Layout::parse("h=0,m=1,s=2,f=3").unwrap()));
+        let mut snap = empty_snapshot();
+        let t0 = Instant::now();
+        tx.send(BleUpdate::Link { connected: true, rssi_dbm: Some(-60) }).unwrap();
+        tx.send(BleUpdate::Packet { at: t0, data: vec![99, 0, 0, 0] }).unwrap();
+        tx.send(BleUpdate::Packet { at: t0, data: vec![10, 7, 12, 14] }).unwrap();
+        ble.drain(&mut snap);
+        assert!(snap.ble_link.connected);
+        assert_eq!(ble.undecodable, 1);
+        assert_eq!(ble.clock.as_ref().unwrap().now(t0).0, TcLock::Locked);
+        assert_eq!(ble.frames_now(t0).unwrap().0, 910_814.0);
+        tx.send(BleUpdate::Link { connected: false, rssi_dbm: None }).unwrap();
+        ble.drain(&mut snap);
+        assert_eq!(ble.clock.as_ref().unwrap().now(t0).0, TcLock::Freewheel);
+    }
 
     #[test]
     fn ltc_freewheels_from_last_anchor() {
@@ -656,6 +783,7 @@ mod tests {
             ltc_channel: None,
             rec_dirs: vec![dir.join("a"), dir.join("b")],
             format: SampleFormat::Float32,
+            ble: None,
         });
         let run = |live: &mut Live, ms: u64| {
             let end = Instant::now() + Duration::from_millis(ms);

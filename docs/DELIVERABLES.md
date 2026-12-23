@@ -84,21 +84,23 @@ Record what the BLUE really does, starting from the [neoguerrero notes](https://
 - **Side task:** ask the author of the notes whether they will share their spec.
 - **Tooling:** `wildtrack ble scan` (★ marks the UltraSync service/name) and `wildtrack ble dump <name>`. The dump prints the GATT table, reads every readable characteristic (frame count/config first), subscribes to all notifications and hex-dumps them with ms timestamps. It notes when exactly 10 arrive, which matches the reported unpaired limit. Save the output with `| tee dump.txt`.
 
-### D8. BLE timecode client ⬜
+### D8. BLE timecode client 🟨
 A `btleplug` client: connect, read config, read name, pair, subscribe, decode. Each notification is a jam point with an `Instant` anchor; between jams the clock freewheels with a fixed latency offset. It reconnects automatically.
 - **Done when:**
   - Streaming continues past the 10-packet limit, so pairing works.
   - BLE TC matches the TC-1/LTC within 1 frame for 30 minutes.
   - After a forced disconnect it shows FREE and returns to LOCK on reconnect.
 - **Needs:** D7.
+- **Progress:** `src/ble_tc.rs`, started with `--ble` (`--ble-device <name>` narrows it). Built: find, connect, config read, subscribe, RSSI, reconnect, and a jam/freewheel clock that slews out jitter. Tested without a BLUE only: unit tests for decoding and the clock, and a real scan on the Mac that found nothing. Blocked on D7: the pairing handshake is **not** implemented, and the byte layout is unknown. Once a dump suggests a layout, try it live with `--ble-layout h=0,m=1,s=2,f=3[,bcd][,fps=25][,df][,lat=ms]` (the offsets here are only an example).
 
-### D9. TUI on live data (phase 2) ⬜
+### D9. TUI on live data (phase 2) 🟨
 The BLE row, the RSSI and the LTC−BLE offset come from real data.
 - **Done when:**
   - Both sources are visible side by side.
   - The master falls back LTC → BLE → freewheel when sources drop.
   - The offset is measured, not simulated.
 - **Needs:** D6, D8.
+- **Progress:** the BLE row, RSSI, LTC−BLE offset (only while both are locked) and the take stamp's fallback to BLE are wired in `src/live.rs`. Not seen with a real BLUE yet.
 
 ---
 
