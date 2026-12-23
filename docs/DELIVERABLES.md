@@ -112,7 +112,7 @@ The BLE row, the RSSI and the LTC−BLE offset come from real data.
 | D11 | Headphone monitoring | DJI → RK809 passthrough with drift-correcting resampling between the two clock domains; latency is measured and noted. |
 | D12 | Hardware display + buttons | The display choice is made. REC/STOP and MARK work through `gpiod` with debouncing. |
 | D13 | systemd service | The board boots into standby in under 10 s; restart on failure. |
-| D14 | Drift correction | A software PLL / `rubato` keeps takes longer than 30 min within 1 frame. |
+| D14 | Drift correction | A software PLL / `rubato` keeps takes longer than 30 min within 1 frame. Until then, LTC on its own input (RK809) runs on another clock than the DJI audio: the stamp can be a few ms off, and the two drift apart in long takes. |
 | D15 | UltraSync emulation (idea) | A `bluer` peripheral sends TC-1 timecode to an iPhone app as an UltraSync BLUE. Only after D7/D8, and only if the BLUE's side of the handshake turns out to be feasible. |
 
 ---

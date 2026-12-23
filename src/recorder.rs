@@ -11,7 +11,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,11 @@ impl SampleFormat {
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// Blocks queued for the writer before new ones are dropped (~10 s at 25 Hz).
 const QUEUE_BLOCKS: usize = 256;
+/// A writer that accepts nothing for this long has failed (a hung card
+/// blocks in the kernel and never returns an error).
+const STUCK_AFTER: Duration = Duration::from_secs(2);
+/// How long to wait for a take to be finalised before giving up on it.
+const FINISH_WITHIN: Duration = Duration::from_secs(5);
 
 /// Everything needed to open a take.
 #[derive(Clone, Debug)]
@@ -80,17 +85,15 @@ pub struct TakeSummary {
     pub frames: u64,
 }
 
-enum Msg {
-    Samples(Vec<f32>),
-    Stop,
-}
-
 pub struct Recorder {
     pub path: PathBuf,
-    tx: Option<SyncSender<Msg>>,
+    /// Dropping it tells the writer to finish the file.
+    tx: Option<SyncSender<Vec<f32>>>,
     handle: Option<JoinHandle<io::Result<TakeSummary>>>,
     /// Samples dropped because the writer could not keep up.
     pub dropped: u64,
+    /// Since when the queue has been full.
+    full_since: Option<Instant>,
 }
 
 /// `<rec_dir>/<YYYY-MM-DD>/T<take>_<YYYYMMDD>_<HHMMSS>.wav`
@@ -113,7 +116,7 @@ pub fn next_take(rec_dir: &Path, today: DateTime<Local>) -> u32 {
     entries
         .filter_map(|e| {
             let name = e.ok()?.file_name().into_string().ok()?;
-            name.strip_prefix('T')?.get(..3)?.parse::<u32>().ok()
+            name.strip_prefix('T')?.split('_').next()?.parse::<u32>().ok()
         })
         .max()
         .map_or(1, |n| n + 1)
@@ -141,24 +144,33 @@ impl Recorder {
         let handle = std::thread::Builder::new()
             .name("bwf-writer".into())
             .spawn(move || write_loop(rx, frames_writer, sync_handle, channels, info.format, thread_path))?;
-        Ok(Self { path, tx: Some(tx), handle: Some(handle), dropped: 0 })
+        Ok(Self { path, tx: Some(tx), handle: Some(handle), dropped: 0, full_since: None })
     }
 
     /// Queues interleaved samples (whole frames). Never blocks; if the
     /// writer is behind, the block is dropped and counted.
     pub fn write(&mut self, samples: &[f32]) {
         let Some(tx) = &self.tx else { return };
-        match tx.try_send(Msg::Samples(samples.to_vec())) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+        match tx.try_send(samples.to_vec()) {
+            Ok(()) => self.full_since = None,
+            Err(TrySendError::Full(_)) => {
                 self.dropped += samples.len() as u64;
+                self.full_since.get_or_insert_with(Instant::now);
             }
+            Err(TrySendError::Disconnected(_)) => self.dropped += samples.len() as u64,
         }
     }
 
     /// The writer's error if its thread has stopped on its own (disk full,
-    /// card pulled, …). After that, further writes are ignored.
+    /// card pulled, …) or is stuck. After that, further writes are ignored.
     pub fn failure(&mut self) -> Option<io::Error> {
+        if self.full_since.is_some_and(|t| t.elapsed() >= STUCK_AFTER) {
+            // Let go of the thread: joining it would block as long as it does.
+            self.tx = None;
+            self.handle = None;
+            self.full_since = None;
+            return Some(io::Error::new(io::ErrorKind::TimedOut, "not accepting data"));
+        }
         if !self.handle.as_ref().is_some_and(|h| h.is_finished()) {
             return None;
         }
@@ -177,14 +189,20 @@ impl Recorder {
     }
 
     fn finish(&mut self) -> io::Result<TakeSummary> {
-        if let Some(tx) = self.tx.take() {
-            // Blocking send: Stop must not be dropped.
-            let _ = tx.send(Msg::Stop);
+        self.tx = None;
+        let Some(h) = self.handle.take() else {
+            return Err(io::Error::other("take already finished"));
+        };
+        // Never join a thread that may hang: this runs on the UI thread. If
+        // it is only slow, it still finishes the file in the background.
+        let deadline = Instant::now() + FINISH_WITHIN;
+        while !h.is_finished() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "disk not responding, file may be incomplete"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
-        match self.handle.take() {
-            Some(h) => h.join().map_err(|_| io::Error::other("writer thread panicked"))?,
-            None => Err(io::Error::other("take already finished")),
-        }
+        h.join().map_err(|_| io::Error::other("writer thread panicked"))?
     }
 }
 
@@ -197,7 +215,7 @@ impl Drop for Recorder {
 }
 
 fn write_loop(
-    rx: Receiver<Msg>,
+    rx: Receiver<Vec<f32>>,
     mut frames_writer: bwavfile::AudioFrameWriter<File>,
     sync_handle: File,
     channels: usize,
@@ -207,9 +225,8 @@ fn write_loop(
     let mut frames = 0u64;
     let mut last_sync = Instant::now();
     loop {
-        let msg = rx.recv_timeout(SYNC_EVERY).ok();
-        match msg {
-            Some(Msg::Samples(mut block)) => {
+        match rx.recv_timeout(SYNC_EVERY) {
+            Ok(mut block) => {
                 if format == SampleFormat::Int24 {
                     // Clip rather than wrap around: float input can exceed full
                     // scale, and even +1.0 is one step past the largest 24-bit value.
@@ -218,8 +235,9 @@ fn write_loop(
                 frames_writer.write_frames(&block).map_err(to_io)?;
                 frames += (block.len() / channels) as u64;
             }
-            Some(Msg::Stop) => break,
-            None => {}
+            // Everything queued has been written by now.
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
         }
         if last_sync.elapsed() >= SYNC_EVERY {
             sync_handle.sync_data()?;
@@ -484,6 +502,29 @@ mod tests {
         assert!(rec.failure().is_none());
         rec.stop().unwrap();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A writer whose thread hangs, as on a card that stops responding.
+    #[test]
+    fn a_stuck_writer_is_reported_and_never_blocks() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (release, hang) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = hang.recv();
+            drop(rx);
+            Err(io::Error::other("released"))
+        });
+        let mut rec = Recorder { path: "x".into(), tx: Some(tx), handle: Some(handle), dropped: 0, full_since: None };
+        rec.write(&[0.0; 4]);
+        rec.write(&[0.0; 4]);
+        assert_eq!(rec.dropped, 4);
+        assert!(rec.failure().is_none(), "a short hiccup is not a failure");
+        rec.full_since = Instant::now().checked_sub(STUCK_AFTER);
+        assert_eq!(rec.failure().unwrap().kind(), io::ErrorKind::TimedOut);
+        let t = Instant::now();
+        drop(rec);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        drop(release);
     }
 
     #[test]

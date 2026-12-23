@@ -29,6 +29,9 @@ const STALL_AFTER: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 const DJI_POLL: Duration = Duration::from_millis(500);
 const STORAGE_POLL: Duration = Duration::from_secs(2);
+/// A destination that has not answered for this long is not used.
+const STORAGE_SILENT: Duration = Duration::from_secs(10);
+const LOSS_REPORT_EVERY: Duration = Duration::from_secs(2);
 
 /// One DJI poll result: events plus the status of every receiver.
 type DjiUpdate = (Vec<DjiEvent>, Vec<(String, dji_device::DeviceStatus)>);
@@ -56,6 +59,60 @@ struct Take {
     writers: Vec<(usize, Recorder)>,
     /// Destinations that failed during this take.
     failed: Vec<usize>,
+    /// The input's running totals when the take started.
+    losses_before: Losses,
+}
+
+/// Audio lost before it reached the recorder, since the program started.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Losses {
+    /// Samples that did not fit in the ring buffer.
+    dropped: u64,
+    /// Interruptions reported by the device timing (xruns).
+    gaps: u64,
+}
+
+/// What the watcher thread of one destination last reported.
+struct Dest {
+    rx: mpsc::Receiver<Option<u64>>,
+    free_bytes: Option<u64>,
+    reported: bool,
+    last_report: Instant,
+}
+
+impl Dest {
+    /// Watches free space on its own thread: a hung card blocks these calls,
+    /// and that must not stall the audio path.
+    fn watch(dir: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel();
+        // If this fails, the destination counts as silent and is not used.
+        let _ = std::thread::Builder::new().name("storage".into()).spawn(move || {
+            // Created up front, so "not writable" means just that.
+            let _ = std::fs::create_dir_all(&dir);
+            while tx.send(fs4::available_space(&dir).ok()).is_ok() {
+                std::thread::sleep(STORAGE_POLL);
+            }
+        });
+        Self::new(rx)
+    }
+
+    fn new(rx: mpsc::Receiver<Option<u64>>) -> Self {
+        Self { rx, free_bytes: None, reported: false, last_report: Instant::now() }
+    }
+
+    fn poll(&mut self, now: Instant) {
+        while let Ok(free) = self.rx.try_recv() {
+            self.free_bytes = free;
+            self.reported = true;
+            self.last_report = now;
+        }
+    }
+
+    /// Safe to touch from this thread: it answered recently and exists.
+    fn usable(&self, now: Instant) -> bool {
+        (!self.reported || self.free_bytes.is_some())
+            && now.saturating_duration_since(self.last_report) < STORAGE_SILENT
+    }
 }
 
 pub struct Live {
@@ -71,9 +128,10 @@ pub struct Live {
     rec_dirs: Vec<PathBuf>,
     format: SampleFormat,
     take: Option<Take>,
-    /// Remaining recording time per destination; `None` when not writable.
-    dest_free: Vec<Option<u64>>,
-    next_storage_poll: Instant,
+    /// Day `snap.next_take` counts for; numbering restarts each day.
+    take_day: chrono::NaiveDate,
+    /// One per entry in `rec_dirs`.
+    dests: Vec<Dest>,
 }
 
 impl Live {
@@ -125,11 +183,11 @@ impl Live {
             ble: cfg.ble.map(BleState::new),
             dji_rx,
             last_tick: Instant::now(),
-            dest_free: vec![None; cfg.rec_dirs.len()],
+            dests: cfg.rec_dirs.iter().cloned().map(Dest::watch).collect(),
             rec_dirs: cfg.rec_dirs,
             format: cfg.format,
             take: None,
-            next_storage_poll: Instant::now(),
+            take_day: Local::now().date_naive(),
         }
     }
 
@@ -137,7 +195,8 @@ impl Live {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
-        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, ble, dji_rx, take, rec_dirs, .. } = self;
+        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, ble, dji_rx, take, rec_dirs, dests, .. } = self;
+        dests.iter_mut().for_each(|d| d.poll(now));
 
         // (Re)open streams; reset what depends on their format.
         if let Some((rate, ch)) = audio.service(now, snap) {
@@ -159,8 +218,8 @@ impl Live {
         {
             snap.recording = None;
             snap.push_event(Level::Error, "Recording stopped: audio input lost");
-            finish_take(t, rec_dirs, snap);
-            snap.next_take = recorder::next_take_all(rec_dirs, Local::now());
+            finish_take(t, rec_dirs, audio.losses, snap);
+            snap.next_take += 1;
         }
 
         // Drain audio into the take, meters (and LTC when it rides on the main input).
@@ -201,7 +260,7 @@ impl Live {
                 *take = None;
                 snap.recording = None;
                 snap.push_event(Level::Error, "Recording stopped: every destination failed");
-                snap.next_take = recorder::next_take_all(rec_dirs, Local::now());
+                snap.next_take += 1;
             } else if t.writers.len() < before {
                 let n = t.writers.len();
                 snap.push_event(
@@ -273,24 +332,20 @@ impl Live {
             None
         };
 
-        if now >= self.next_storage_poll {
-            self.next_storage_poll = now + STORAGE_POLL;
-            let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
-            let bytes_per_sec = u64::from(rate) * u64::from(ch) * self.format.bytes();
-            self.dest_free = rec_dirs.iter().map(|d| fs4::available_space(d).ok().map(|b| b / bytes_per_sec)).collect();
-        }
+        let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
+        let bytes_per_sec = u64::from(rate) * u64::from(ch) * self.format.bytes();
         let failed = |i: &usize| take.as_ref().is_some_and(|t| t.failed.contains(i));
         snap.destinations = rec_dirs
             .iter()
             .enumerate()
             .map(|(i, dir)| DestStatus {
                 path: dir.display().to_string(),
-                free_secs: self.dest_free[i],
+                free_secs: dests[i].free_bytes.map(|b| b / bytes_per_sec),
                 state: if take.as_ref().is_some_and(|t| t.writers.iter().any(|(d, _)| *d == i)) {
                     DestState::Recording
                 } else if failed(&i) {
                     DestState::Failed
-                } else if self.dest_free[i].is_none() {
+                } else if !dests[i].reported || !dests[i].usable(now) {
                     DestState::Unavailable
                 } else {
                     DestState::Ready
@@ -325,18 +380,27 @@ impl Live {
         };
         let (sample_rate, channels) = (cap.sample_rate, cap.channels);
         let started = Local::now();
-        let take = recorder::next_take_all(&self.rec_dirs, started);
+        let now = Instant::now();
+        let usable: Vec<bool> = self.dests.iter().map(|d| d.usable(now)).collect();
+        // Never lower than the UI shows; an unusable destination is not asked.
+        let reachable: Vec<PathBuf> =
+            self.rec_dirs.iter().zip(&usable).filter(|(_, ok)| **ok).map(|(d, _)| d.clone()).collect();
+        let take = recorder::next_take_all(&reachable, started);
+        let take = if started.date_naive() == self.take_day { take.max(self.snap.next_take) } else { take };
+        self.take_day = started.date_naive();
 
         // Stamp in the order of the UI's master: a locked source (LTC first),
         // then a freewheeling one, else the system clock.
-        let now = Instant::now();
+        // The take's first sample is the next one drained, so the stamp is
+        // for the moment of the last drain.
+        let now = self.last_tick;
         let ltc = self.ltc.as_mut().and_then(|l| l.frames_now(now));
         let ble = self.ble.as_ref().and_then(|b| b.frames_now(now));
         let ble_first = self.snap.ltc.lock != TcLock::Locked && self.snap.ble.lock == TcLock::Locked;
         let stamp = if ble_first { ble.or(ltc) } else { ltc.or(ble) };
         let (time_reference, rate, tc_text) = match stamp {
             Some((frames, rate, drop)) => (
-                recorder::time_reference(frames, rate, sample_rate),
+                recorder::time_reference(ltc::wrap_day(frames, rate, drop), rate, sample_rate),
                 Some((rate, drop)),
                 format!("{} ({} fps)", ltc::timecode_at(frames, rate, drop), rate.label()),
             ),
@@ -349,6 +413,17 @@ impl Live {
                 )
             }
         };
+        if stamp.is_some() && self.snap.ltc.lock != TcLock::Locked && self.snap.ble.lock != TcLock::Locked {
+            self.snap.push_event(Level::Warn, "REC on freewheeling timecode: no source is locked");
+        }
+        let assumed = self.ltc.as_ref().and_then(|l| l.last_frame).filter(|f| f.rate_assumed && !ble_first);
+        if let Some(f) = assumed {
+            let ntsc = if f.rate.nominal() == 24 { "23.976" } else { "29.97" };
+            self.snap.push_event(
+                Level::Error,
+                format!("REC stamped as {} fps before the rate was measured: wrong if LTC is {ntsc}", f.rate.label()),
+            );
+        }
         let dji = &self.snap.dji;
         let track_names = (0..usize::from(channels))
             .map(|i| match dji.tx.get(i).filter(|t| dji.connected && t.link) {
@@ -362,6 +437,11 @@ impl Live {
         let mut writers = Vec::new();
         let mut failed = Vec::new();
         for (d, dir) in self.rec_dirs.iter().enumerate() {
+            if !usable[d] {
+                self.snap.push_event(Level::Error, format!("REC on {} skipped: not writable", dir.display()));
+                failed.push(d);
+                continue;
+            }
             match Recorder::start(dir, info.clone()) {
                 Ok(rec) => {
                     self.snap.push_event(Level::Info, format!("  → {}", rec.path.display()));
@@ -386,12 +466,18 @@ impl Live {
             ),
         );
         self.snap.recording = Some(Recording { take, started: Instant::now() });
-        self.take = Some(Take { writers, failed });
+        self.snap.next_take = take;
+        self.take = Some(Take { writers, failed, losses_before: self.audio.losses });
     }
 }
 
 /// Closes a take on every destination still writing and reports each.
-fn finish_take(take: Take, rec_dirs: &[PathBuf], snap: &mut Snapshot) {
+fn finish_take(take: Take, rec_dirs: &[PathBuf], losses: Losses, snap: &mut Snapshot) {
+    let dropped = losses.dropped - take.losses_before.dropped;
+    let gaps = losses.gaps - take.losses_before.gaps;
+    if dropped > 0 || gaps > 0 {
+        snap.push_event(Level::Error, format!("Take has holes: {dropped} samples dropped, {gaps} input gaps"));
+    }
     for (d, rec) in take.writers {
         let dir = rec_dirs[d].display().to_string();
         let dropped = rec.dropped;
@@ -422,8 +508,8 @@ impl Source for Live {
             Command::ToggleRecord => match self.take.take() {
                 Some(t) => {
                     self.snap.recording = None;
-                    finish_take(t, &self.rec_dirs, &mut self.snap);
-                    self.snap.next_take = recorder::next_take_all(&self.rec_dirs, Local::now());
+                    finish_take(t, &self.rec_dirs, self.audio.losses, &mut self.snap);
+                    self.snap.next_take += 1;
                 }
                 None => self.start_take(),
             },
@@ -479,12 +565,31 @@ struct Slot {
     last_progress: Instant,
     next_retry: Instant,
     last_open_error: Option<String>,
+    /// Running totals over all streams this slot has had open.
+    losses: Losses,
+    /// Counters of the current stream already added to `losses`.
+    stream_losses: Losses,
+    /// Totals at the last event about them.
+    reported: Losses,
+    next_loss_report: Instant,
 }
 
 impl Slot {
     fn new(label: &'static str, cfg: CaptureConfig) -> Self {
         let now = Instant::now();
-        Self { label, cfg, cap: None, last_frames: 0, last_progress: now, next_retry: now, last_open_error: None }
+        Self {
+            label,
+            cfg,
+            cap: None,
+            last_frames: 0,
+            last_progress: now,
+            next_retry: now,
+            last_open_error: None,
+            losses: Losses::default(),
+            stream_losses: Losses::default(),
+            reported: Losses::default(),
+            next_loss_report: now,
+        }
     }
 
     /// Checks the stream; returns `(rate, channels)` when it was just opened.
@@ -492,6 +597,23 @@ impl Slot {
         if let Some(cap) = &self.cap {
             if let Some(err) = cap.last_error.lock().ok().and_then(|mut e| e.take()) {
                 snap.push_event(Level::Warn, format!("{}: {err}", self.label));
+            }
+            let current = Losses {
+                dropped: cap.stats.dropped.load(Ordering::Relaxed),
+                gaps: cap.stats.gaps.load(Ordering::Relaxed),
+            };
+            self.losses.dropped += current.dropped - self.stream_losses.dropped;
+            self.losses.gaps += current.gaps - self.stream_losses.gaps;
+            self.stream_losses = current;
+            if self.losses != self.reported && now >= self.next_loss_report {
+                let dropped = self.losses.dropped - self.reported.dropped;
+                let gaps = self.losses.gaps - self.reported.gaps;
+                snap.push_event(
+                    Level::Error,
+                    format!("{}: audio lost ({dropped} samples dropped, {gaps} gaps)", self.label),
+                );
+                self.reported = self.losses;
+                self.next_loss_report = now + LOSS_REPORT_EVERY;
             }
             let frames = cap.stats.frames.load(Ordering::Relaxed);
             if frames != self.last_frames {
@@ -518,6 +640,7 @@ impl Slot {
                 );
                 let fmt = (cap.sample_rate, usize::from(cap.channels));
                 self.last_frames = 0;
+                self.stream_losses = Losses::default();
                 self.last_progress = now;
                 self.last_open_error = None;
                 self.cap = Some(cap);
@@ -730,6 +853,21 @@ impl BleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_or_missing_destinations_are_not_used() {
+        let (tx, rx) = mpsc::channel();
+        let mut d = Dest::new(rx);
+        let t0 = d.last_report;
+        assert!(d.usable(t0), "not reported yet: give it a chance");
+        assert!(!d.usable(t0 + STORAGE_SILENT), "hung from the start");
+        tx.send(Some(1_000)).unwrap();
+        d.poll(t0);
+        assert!(d.usable(t0) && !d.usable(t0 + STORAGE_SILENT));
+        tx.send(None).unwrap();
+        d.poll(t0);
+        assert!(!d.usable(t0));
+    }
 
     #[test]
     fn offset_is_signed_and_wraps_at_midnight() {

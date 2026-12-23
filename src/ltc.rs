@@ -29,6 +29,9 @@ pub struct LtcFrame {
     /// Frame rate; refined from frame spacing once `rate_confirmed`.
     pub rate: FrameRate,
     pub rate_confirmed: bool,
+    /// `rate` is a guess: LTC looks the same at 24 and 23.976 (and at 30 and
+    /// 29.97), and this input has not been measured long enough yet.
+    pub rate_assumed: bool,
     /// Zero-based per-channel sample index of the frame's final edge, i.e.
     /// where the next frame begins.
     pub end_sample: u64,
@@ -51,6 +54,9 @@ pub struct LtcInput {
     channels: u16,
     samples_in: u64,
     meter: RateMeter,
+    /// Last measured rate, kept across losses and jumps: the meter restarts
+    /// there, but the generator's rate rarely changes.
+    measured: Option<(DecodedRate, FrameRate)>,
 }
 
 impl LtcInput {
@@ -62,6 +68,7 @@ impl LtcInput {
             channels,
             samples_in: 0,
             meter: RateMeter::default(),
+            measured: None,
         }
     }
 
@@ -135,14 +142,25 @@ impl LtcInput {
         let end_sample = tc.sample_index?.saturating_sub(1);
         self.meter.observe(end_sample, tc.frame_index()?);
         let real = self.meter.fps(self.sample_rate);
+        if real.is_some() {
+            self.measured = Some((decoded, refine(decoded, real)));
+        }
+        let known = self.measured.filter(|(d, _)| *d == decoded).map(|(_, rate)| rate);
+        let ambiguous = matches!(decoded, DecodedRate::Fps24 | DecodedRate::Fps30);
         Some(LtcFrame {
             timecode: to_timecode(tc.label),
             drop_frame: tc.label.drop_frame,
-            rate: refine(decoded, real),
+            rate: known.unwrap_or_else(|| refine(decoded, None)),
             rate_confirmed: real.is_some(),
+            rate_assumed: ambiguous && known.is_none(),
             end_sample,
         })
     }
+}
+
+/// Brings a freewheeled position past midnight back into the day.
+pub fn wrap_day(frames: f64, rate: FrameRate, drop_frame: bool) -> f64 {
+    frames.rem_euclid(timecode_tools::label::frames_per_day(rate.nominal(), drop_frame) as f64)
 }
 
 /// Label for a position in frames since midnight (fractional part dropped),
@@ -243,6 +261,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn measured_rate_survives_a_relock() {
+        let pcm = to_f32(&generate(synth(24_000.0 / 1001.0, 24, false, 96)).pcm);
+        let mut input = LtcInput::new(SR, 1, 1);
+        let mut run = |pcm: &[f32]| pcm.chunks(256).flat_map(|c| input.push(c).unwrap()).collect::<Vec<_>>();
+        let first = frames(&run(&pcm));
+        assert!(first[0].rate_assumed, "24 or 23.976 is unknown at first");
+        run(&vec![0.0; SR as usize * 2]);
+        let again = frames(&run(&pcm));
+        assert!(!again[0].rate_confirmed && !again[0].rate_assumed);
+        assert_eq!(again[0].rate, FrameRate { num: 24_000, den: 1001 });
     }
 
     fn last_rate(rate: f64, nominal: u32, drop: bool) -> LtcFrame {
