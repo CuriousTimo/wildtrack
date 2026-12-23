@@ -843,7 +843,7 @@ fn empty_snapshot() -> Snapshot {
         dji: disconnected_dji(),
         mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
         audio_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
-        ble_link: BleLink { connected: false, rssi_dbm: None },
+        ble_link: BleLink::new(false, None),
         destinations: Vec::new(),
         last_end: None,
         events: Default::default(),
@@ -1226,7 +1226,8 @@ impl BleState {
             match update {
                 BleUpdate::Event(level, text) => snap.push_event(level, text),
                 BleUpdate::Link { connected, rssi_dbm } => {
-                    snap.ble_link = BleLink { connected, rssi_dbm };
+                    snap.ble_link.connected = connected;
+                    snap.ble_link.rssi_dbm = rssi_dbm;
                     if let Some(c) = self.clock.as_mut() {
                         c.set_connected(connected);
                     }
@@ -1238,6 +1239,7 @@ impl BleState {
 
     fn packet(&mut self, at: Instant, data: &[u8], snap: &mut Snapshot) {
         self.packets += 1;
+        snap.ble_link.last_packet = Some(at);
         let (Some(layout), Some(clock)) = (&self.layout, self.clock.as_mut()) else {
             // Show the first few raw; `wildtrack ble dump` is for real captures.
             if self.packets <= 3 {
@@ -1292,6 +1294,9 @@ mod tests {
         tx.send(BleUpdate::Packet { at: t0, data: vec![10, 7, 12, 14] }).unwrap();
         ble.drain(&mut snap);
         assert!(snap.ble_link.connected);
+        // Each packet blinks the LED, then it goes dark.
+        assert!(snap.ble_link.blink(t0));
+        assert!(!snap.ble_link.blink(t0 + BleLink::BLINK));
         assert_eq!(ble.undecodable, 1);
         assert_eq!(ble.clock.as_ref().unwrap().now(t0).0, TcLock::Locked);
         assert_eq!(ble.frames_now(t0).unwrap().0, 910_814.0);

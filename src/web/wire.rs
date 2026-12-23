@@ -190,6 +190,8 @@ struct Input<'a> {
 struct BleLink {
     connected: bool,
     rssi_dbm: Option<i16>,
+    /// The BLUE's LED, mirrored.
+    blink: bool,
 }
 
 #[derive(Serialize)]
@@ -293,7 +295,11 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
         },
         mic_in: input(&s.mic_in),
         audio_in: input(&s.audio_in),
-        ble_link: BleLink { connected: s.ble_link.connected, rssi_dbm: s.ble_link.rssi_dbm },
+        ble_link: BleLink {
+            connected: s.ble_link.connected,
+            rssi_dbm: s.ble_link.rssi_dbm,
+            blink: s.ble_link.blink(now),
+        },
         destinations: s
             .destinations
             .iter()
@@ -348,7 +354,15 @@ pub fn change_key(s: &Snapshot, stalled: bool) -> String {
             s.storage_left_secs.map(|secs| secs < 1800),
             stalled,
         ),
-        (tc(&s.ltc), tc(&s.ble), &s.dji, &s.mic_in, &s.audio_in, s.ble_link.connected),
+        (
+            tc(&s.ltc),
+            tc(&s.ble),
+            &s.dji,
+            &s.mic_in,
+            &s.audio_in,
+            s.ble_link.connected,
+            s.ble_link.blink(Instant::now())
+        ),
     );
     for c in &s.channels {
         let _ = write!(k, "{:?}", c.name);

@@ -424,7 +424,12 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
         (true, None) => " connected".to_string(),
         (false, _) => " disconnected".to_string(),
     };
-    lines.push(Line::from(vec![Span::raw("UltraSync  "), dot(ble.connected), Span::raw(ble_text)]));
+    let led = if ble.blink(Instant::now()) {
+        Span::styled(" ◉", Style::new().fg(Color::Yellow))
+    } else {
+        Span::styled(" ◦", Style::new().fg(Color::DarkGray))
+    };
+    lines.push(Line::from(vec![Span::raw("UltraSync  "), dot(ble.connected), led, Span::raw(ble_text)]));
     for dest in &s.destinations {
         let (mark, color) = match dest.state {
             DestState::Ready => ("●", Color::Green),

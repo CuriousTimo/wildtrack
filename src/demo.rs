@@ -98,7 +98,7 @@ impl Demo {
             },
             mic_in: MicInStatus { device: "RK809 mic in".into(), sample_rate: SAMPLE_RATE, open: true },
             audio_in: MicInStatus { device: "DJI receiver".into(), sample_rate: SAMPLE_RATE, open: true },
-            ble_link: BleLink { connected: true, rssi_dbm: Some(-61) },
+            ble_link: BleLink::new(true, Some(-61)),
             destinations: vec![DestStatus {
                 path: "/media/sd".into(),
                 free_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
@@ -173,7 +173,12 @@ impl Demo {
             None => -3.0 - self.rng.next_f32() as f64 * 4.0,
             Some(since) => -3.0 - now.duration_since(since).as_secs_f64() * 2.0,
         };
-        self.snap.ble.timecode = Some(Timecode::from_frames(frames_at(ble_offset_ms), fps));
+        let ble_frames = frames_at(ble_offset_ms);
+        // Like the BLUE: one packet a second, at frame 08.
+        if self.ble_down_since.is_none() && ble_frames % u64::from(fps) == 8 {
+            self.snap.ble_link.last_packet = Some(now);
+        }
+        self.snap.ble.timecode = Some(Timecode::from_frames(ble_frames, fps));
         self.snap.ble.position = Some((now, exact(ble_offset_ms)));
         self.snap.ltc_ble_offset_ms = (!self.ltc_down).then_some(-ble_offset_ms as f32);
         self.snap.ble_link.rssi_dbm = self.ble_down_since.is_none().then(|| -58 - (self.rng.next_f32() * 6.0) as i16);

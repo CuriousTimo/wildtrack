@@ -176,6 +176,23 @@ pub struct DestStatus {
 pub struct BleLink {
     pub connected: bool,
     pub rssi_dbm: Option<i16>,
+    /// When the last timecode packet arrived: the BLUE sends one as its LED
+    /// blinks.
+    pub last_packet: Option<Instant>,
+}
+
+impl BleLink {
+    /// How long the LED shows lit after a packet.
+    pub const BLINK: std::time::Duration = std::time::Duration::from_millis(200);
+
+    pub fn new(connected: bool, rssi_dbm: Option<i16>) -> Self {
+        Self { connected, rssi_dbm, last_packet: None }
+    }
+
+    /// The BLUE's LED, mirrored: lit just after each packet.
+    pub fn blink(&self, now: Instant) -> bool {
+        self.last_packet.is_some_and(|t| now.saturating_duration_since(t) < Self::BLINK)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +308,7 @@ mod tests {
             },
             mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
             audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
-            ble_link: BleLink { connected: false, rssi_dbm: None },
+            ble_link: BleLink::new(false, None),
             destinations: Vec::new(),
             last_end: None,
             events: VecDeque::new(),

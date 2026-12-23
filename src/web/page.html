@@ -133,6 +133,8 @@ section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
 .row .b{text-align:right;white-space:nowrap}
 .row small{font-size:14px;color:var(--mid)}
 .badge{font-weight:800;font-size:14px}
+.led{display:inline-block;width:9px;height:9px;border-radius:50%;background:#555;margin-left:6px;vertical-align:middle}
+.led.on{background:#f5c400}
 .badge.bad{background:var(--warn);color:var(--on-warn);padding:1px 6px;border-radius:3px}
 .badge.rec{background:var(--red);color:var(--on-red);padding:1px 6px;border-radius:3px}
 .srcrow{display:grid;grid-template-columns:42px 1fr auto;gap:0 10px;align-items:baseline;padding:4px 0}
@@ -445,7 +447,7 @@ function draw() {
     h += `<div class="row"><span class="a">DJI receiver${d.connected ? ` <small>gain ${d.gain_db == null ? "unknown" : (d.gain_db > 0 ? "+" : "") + d.gain_db + " dB"}</small>` : ""}</span><span class="b">${d.connected ? yes(d.stereo, "Stereo", "Mono mix") : yes(false, "", "Unplugged")}</span></div>`;
     if (d.connected) d.tx.forEach((t, i) => h += `<div class="row"><span class="a">TX${i + 1} ${esc(t.name)}</span><span class="b">${t.battery_pct == null ? "" : `<span class="bat"><i style="width:${+t.battery_pct}%"></i></span>${+t.battery_pct}% `}${t.link ? "" : yes(false, "", "No radio link")}</span></div>`);
     if (S.channels.some(c => c.ltc)) h += input("LTC input", S.mic_in);
-    h += `<div class="row"><span class="a">UltraSync BLUE${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
+    h += `<div class="row"><span class="a">UltraSync BLUE<span class="led${S.ble_link.blink ? " on" : ""}" title="LED of the BLUE"></span>${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
     return h;
   })());
   setButtons();
