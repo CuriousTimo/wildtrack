@@ -42,6 +42,15 @@ sudo tee /etc/security/limits.d/95-wildtrack-audio.conf >/dev/null <<'LIMITS'
 @audio   -  rtprio   95
 @audio   -  memlock  unlimited
 LIMITS
+# With CONFIG_RT_GROUP_SCHED (the Rockchip kernels have it) a process in a
+# cgroup with the cpu controller on (any systemd service, any login) gets no
+# real-time budget, and SCHED_FIFO is refused despite the limit above. Turning
+# the real-time bandwidth limit off lifts that.
+sudo tee /etc/sysctl.d/90-wildtrack-rt.conf >/dev/null <<'SYSCTL'
+# Real-time scheduling for Wildtrack's audio threads inside cgroups
+kernel.sched_rt_runtime_us = -1
+SYSCTL
+sudo sysctl -q -p /etc/sysctl.d/90-wildtrack-rt.conf
 for group in audio plugdev bluetooth; do
     if getent group "$group" >/dev/null; then
         sudo usermod -aG "$group" "$USER_NAME"

@@ -1,52 +1,85 @@
 # Wildtrack
 
-A headless multi-channel field audio recorder written in **Rust**, running on an **Orange Pi CM4 (8 GB RAM / 64 GB eMMC)** on the **Orange Pi CM4 Base Board**.
+**A headless multi-track field audio recorder with timecode, written in Rust.** It runs on a small Linux board (developed on an Orange Pi CM4) and is steered from a phone over its own wifi, or over SSH in a terminal UI. Every take is a **Broadcast Wave (BWF)** file with `bext` and `iXML` metadata and a timecode stamp, so it drops into DaVinci Resolve, Premiere or any NLE in sync with the camera footage.
 
-Wildtrack records isolated multi-track audio from a **DJI Mic Series Mobile Receiver (USB-C)**. It gets timecode either over a wire from a **Deity TC-1** (LTC) or wirelessly from an **Atomos UltraSync BLUE** (BLE). It writes **Broadcast Wave Format (BWF `.wav`)** files with embedded `bext`/`iXML` timecode metadata, so they line up instantly in DaVinci Resolve with footage from a Sony a6700 + Atomos Ninja V rig.
+Timecode comes in over a wire as **LTC** (from any timecode box, on any audio input), or wirelessly over Bluetooth LE from an **Atomos UltraSync BLUE**.
 
----
+![Web GUI while recording](docs/img/web-main.png)
 
-## Current focus
+## Features
 
-1. **Audio in + Deity TC-1 (wired LTC).** Capture DJI USB audio together with LTC from the TC-1 on the Base Board's RK809 mic input. Decode the LTC into a running SMPTE clock.
-2. **Bluetooth timecode with the UltraSync BLUE.** Use the BLE GATT handshake and notifications from the UltraSync BLUE to keep a freewheeling SMPTE clock.
-3. **Terminal UI over SSH for testing and debugging.** A clear full-screen TUI (`ratatui` + `crossterm`) shown when you log in over SSH. It has:
-   - per-channel peak/RMS meters with clip indicators
-   - the LTC and BLE timecode next to each other, with lock state, fps and the offset between them
-   - DJI receiver status (Stereo mode, gain, TX battery, RF link)
-   - device and connection state, and a scrolling event log
-   It reads the same lock-free state as the later hardware display, so it never blocks the audio thread.
+- **Timecode:** LTC decoded live from any input channel, with lock, loss, jumps and freewheel; 23.976/24/25/29.97/29.97 DF/30/48/50/59.94/60 fps, with 23.976 and 29.97 told apart from 24 and 30 by measurement. Or BLE timecode from an UltraSync BLUE ([protocol](docs/ULTRASYNC-BLE.md)).
+- **Files:** polyphonic BWF/RF64, 24-bit integer or 32-bit float. `bext` time reference and description; `iXML` with frame rate, project, scene, take, tape and a name for every track. Files are synced to disk every second, so a power cut leaves a playable file.
+- **Redundant recording** to several drives at once, each with its own writer; one that fails or fills up drops out while the take goes on.
+- **Never on the system disk:** takes go to a microSD card or USB drive only.
+- **Web GUI** for a phone, tablet or laptop: big timecode, meters, REC/STOP/MARK, scene and take, settings, and a file browser with download per take or per day (zip). PIN-protected.
+- **Terminal UI** over SSH, with the same information and controls.
+- **Robust:** the recorder never waits for a screen or a browser. A lost input closes the take and recording resumes in a new one; lost audio is replaced by silence of the same length so timecode stays right.
+- **Runs as a system service**, without a screen, from boot.
+- **DJI Mic receivers** (USB-C Mobile Receiver): put into stereo mode automatically, with gain, battery and RF status shown.
+- Works with any audio input ALSA (Linux) or CoreAudio (macOS) can open.
 
-Everything else waits until these work on hardware: the BWF writer, the hardware display, the buttons and the systemd service.
-
-## Try the terminal UI
+## Try it without hardware
 
 ```sh
-cargo run -- --demo
+cargo run -- --demo                           # terminal UI with simulated devices
+cargo run -- --demo --web 127.0.0.1:8080      # ...and the web GUI on http://127.0.0.1:8080
 ```
 
-This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
+The terminal UI needs a terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `t` scene/take, `s` settings, `q` quit; `l`, `b` and `u` simulate losing LTC, BLE or the DJI receiver.
+
+```text
+ WILDTRACK  ● REC T001  00:00:00   DEMO                24-bit · 49h42m left on /media/sd   21:51:44
+┌ LOCK · LTC · 25 fps ─────────────────────┐┌ Sources ─────────────────────────────────────────────┐
+│   ███  █    ███  █    █ █ █ █    █  ███  ││Src  Timecode    fps     Lock  Device                 │
+│     █ ██  █ █   ██  █ █ █ █ █ █ ██  █    ││LTC  21:51:44:16 25      LOCK  Line in, channel 1     │
+│   ███  █    ███  █    ███ ███    █  ███  ││BLE  21:51:44:16 25      FREE  BLE timecode           │
+│   █    █  █   █  █  █   █   █ █  █  █ █  ││                                                      │
+│   ███ ███   ███ ███     █   █   ███ ███  ││                                                      │
+└──────────────────────────────────────────┘└ LTC−BLE +3.0 ms (+0.08 fr) ──────────────────────────┘
+┌ Levels (dBFS) ───────────────────────────────────────────────────────────────────────────────────┐
+│CH1 DJI Mic 2    ···························································   -inf pk   -inf     │
+│CH2 DJI Mic Mini ···························································   -inf pk   -inf     │
+│LTC in           ████████████████████████████████████████▒▒▒················  -19.7 pk  -16.7     │
+│                            -48         -36        -24   -18   -12   -6     0                     │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Devices ─────────────────────────────────┐┌ Events ──────────────────────────────────────────────┐
+│Audio in   ● receiving · USB audio · 48 kH││21:51:44 INFO Demo mode: all devices are simulated    │
+│DJI RX     Stereo  gain +0 dB             ││21:51:44 INFO DJI receiver attached (2ca3), Stereo    │
+│  TX1 DJI Mic 2    ▮▮▮▮▮  81%  RF ok      ││              mode applied                            │
+│  TX2 DJI Mic Mini ▮▮▮▮▯  63%  RF ok      ││21:51:44 INFO Mic in opened: 48 kHz, LTC locked at 25 │
+│LTC in     ● receiving · Onboard in · 48 k││              fps                                     │
+│BLE timecode  ○ ◦ disconnected            ││21:51:44 INFO UltraSync BLUE connected: config read,  │
+│Rec        ● REC 49h42m   /media/sd       ││              timecode notifications subscribed       │
+└──────────────────────────────────────────┘└──────────────────────────────────────────────────────┘
+ q  quit   r  rec/stop   m  mark   t  take   s  settings   simulate:  l  LTC   b  BLE   u  DJI
+```
 
 ## Web GUI
 
 ```sh
-cargo run -- --demo --web 127.0.0.1:8080     # try it on this computer: http://127.0.0.1:8080
-wildtrack --audio-device Receiver --web      # on the recorder: every network interface, port 8080
+wildtrack --web                          # every network interface, port 8080, random PIN
+wildtrack --web 192.168.4.1:8080 --web-pin 2468
 ```
 
-`--web` serves one page that shows the same state as the terminal UI, live, in a browser on a phone, tablet or laptop: timecode, levels, destinations, devices and events, with **REC** (one tap), **STOP** (hold for a second) and **MARK**. The page asks for a **PIN** first. It is shown at the bottom right of the terminal UI; without `--web-pin <digits>` a new random one is made at every start. A wrong PIN costs waiting time, doubling up to a minute.
+`--web` serves one page that shows the recorder live: timecode, levels, destinations, devices and events, with **REC** (one tap), **STOP** (hold for a second) and **MARK**. It asks for a **PIN** first: the one given with `--web-pin`, or a random one shown at the bottom right of the terminal UI. A wrong PIN costs waiting time, doubling up to a minute. Light and dark theme.
 
-- The web GUI is off unless `--web` is given. It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. `scripts/pi-wifi.sh` sets that wifi up on the Orange Pi: see [docs/PI-SETUP.md](docs/PI-SETUP.md#the-recorders-own-wifi).
-- A browser can never hold up a take. The page only reads what the recorder publishes; a page that cannot keep up is dropped, and at most 8 pages are open at once.
-- When the link is lost, the page says so within 1.5 s, shows the last known state as such and disables its buttons. Commands are never queued.
+| Settings | Scene and take | Files |
+|---|---|---|
+| ![Settings](docs/img/web-settings.png) | ![Scene and take](docs/img/web-slate.png) | ![Files](docs/img/web-files.png) |
+
+- **Settings:** frame rate; per audio input a description, which one is recorded and which one carries LTC; channels, LTC channel and buffer size; descriptions of the audio outputs; BLE timecode; destinations, sample format, project and tape. Applied without a restart (not while recording) and saved to the settings file.
+- **Scene and take:** set the scene (e.g. `12A`) and, if needed, the take number. Files are named `12A_T003_20261223_205042.wav`; without a scene, `T003_…`. A take number already recorded today is refused.
+- **Files:** every take on every destination, newest first, with start timecode, length and size. Download one take or a whole day as a zip (stored, not compressed, streamed), or delete a take. Deleting is refused while recording.
+- It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. `scripts/pi-wifi.sh` sets that wifi up: see [docs/PI-SETUP.md](docs/PI-SETUP.md#the-recorders-own-wifi).
+- A browser can never hold up a take: the page only reads what the recorder publishes, a page that cannot keep up is dropped, and at most 8 are open at once. When the link is lost the page says so within 1.5 s and disables its buttons; commands are never queued.
 - Who started, stopped or marked from a browser is in the events, with the address it came from.
-- Not there: listening in, downloading files, changing settings, and cancelling the automatic resume after a lost input (that is `r` in the terminal UI).
 
 Design, message format and decisions: [docs/webui/DESIGN.md](docs/webui/DESIGN.md). The page is `src/web/page.html`, built into the binary.
 
-## Orange Pi
+## Settings
 
-Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The OS goes on the eMMC; recordings go to microSD or USB.
+Settings live in `~/.config/wildtrack/config.toml` (`--config` chooses another file). The terminal UI (`s`) and the web GUI both edit and save it; command-line options go before it for that run. The descriptions given to inputs and outputs are shown everywhere and written into the files as track names.
 
 ## Run live
 
@@ -54,13 +87,28 @@ Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The
 wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128 --rec-dir /media/sd
 ```
 
-This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. `--ble` connects to the UltraSync BLUE, but its timecode cannot be decoded until the byte layout is captured (D7).
+This runs the terminal UI on real devices. **`r` records** a take to `<rec-dir>/<date>/`, stamped with the timecode of its first sample. `--format float32` writes 32-bit float. `--ble` adds the UltraSync BLUE as a timecode source. `wildtrack --help` lists every option.
 
 **Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails or hangs mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time, or why it cannot be used (`not mounted`, `read-only`, `full`, …). A destination that failed is not used again until a test write to it has succeeded. One that stops taking data for a few seconds shows `REC STALLED` while its audio waits in a queue.
 
 **If the audio input goes away during a take** (receiver unplugged), the take is closed, the header shows `INPUT LOST`, and recording resumes in a new take once the input delivers audio again and a destination is usable. Lost audio (ring buffer overflow, a disk that is too slow) is reported in the events, flagged in the header as `AUDIO LOST`, and replaced by silence of the same length in the file, so everything after it stays on its timecode. Gaps inside the audio device itself (xruns) are counted but their length is unknown, so they are not padded.
 
-**If the terminal goes away during a take** (SSH dropped), recording continues without a screen; see [docs/PI-SETUP.md](docs/PI-SETUP.md) for tmux, which keeps the screen too. Every event is also written to `~/.local/state/wildtrack/events.log` (`--log` changes the file).
+**If the terminal goes away during a take** (SSH dropped), recording continues without a screen. Every event is also written to `~/.local/state/wildtrack/events.log` (`--log` changes the file).
+
+## Run as a service
+
+`--headless` runs the recorder without the terminal UI until it gets SIGTERM, which ends a running take cleanly; it is steered from the web GUI. On the Pi:
+
+```sh
+sudo scripts/pi-service.sh install --pin 2468     # install, enable and start wildtrack.service
+sudo scripts/pi-service.sh status
+```
+
+It starts at boot as your user, with real-time priority for the audio threads, and restarts after a crash. The PIN and the web address are kept in `/etc/default/wildtrack`; everything else comes from the settings file. Details: [docs/PI-SETUP.md](docs/PI-SETUP.md#run-it-as-a-service).
+
+## Orange Pi
+
+Setup, building, the recorder's own wifi and the service: [docs/PI-SETUP.md](docs/PI-SETUP.md). The OS goes on the eMMC; recordings go to microSD or USB.
 
 ## Hardware test commands
 
@@ -71,29 +119,30 @@ wildtrack capture -d rk809 --ltc 1      # ...and decode LTC live from channel 1
 wildtrack capture -s 1800 ...           # 30-minute run; exit code 1 if anything was lost
 wildtrack dji                           # put the DJI receiver in Stereo mode, show status
 wildtrack dji --watch                   # keep running; handles unplug/replug
+wildtrack ble scan                      # Bluetooth LE devices nearby
 ```
 
 `-d` takes a device id as `wildtrack devices` prints it (`hw:CARD=…`), or part of the device name. On Linux the DJI receiver needs a udev rule for USB access; `wildtrack dji` prints it when access is denied.
 
-## Check a TC-1 recording
+## Check an LTC recording
 
-Record a few seconds from the mic input on the Orange Pi (find the card with `arecord -l`), then decode it:
+Record a few seconds of LTC (find the card with `arecord -l`), then decode it:
 
 ```sh
-arecord -D plughw:<card>,0 -f S16_LE -r 48000 -c 2 -d 20 tc1.wav
-wildtrack ltc tc1.wav            # LTC on channel 1
-wildtrack ltc tc1.wav -c 2       # or on channel 2
-wildtrack ltc tc1.wav --frames   # list every frame
+arecord -D plughw:<card>,0 -f S16_LE -r 48000 -c 2 -d 20 tc.wav
+wildtrack ltc tc.wav            # LTC on channel 1
+wildtrack ltc tc.wav -c 2       # or on channel 2
+wildtrack ltc tc.wav --frames   # list every frame
 ```
 
-It reports the peak level, lock/loss/jump events, the first and last timecode, the frame rate (23.976 and 29.97 are told apart from 24 and 30) and the timecode at sample 0 with its bext `time_reference`. The exit code is 0 when LTC was found, 1 when not, and 2 on an error.
+It reports the peak level, lock/loss/jump events, the first and last timecode, the frame rate and the timecode at sample 0 with its bext `time_reference`. The exit code is 0 when LTC was found, 1 when not, and 2 on an error.
 
 ---
 
 ## Hardware
 
 - **SBC:** Orange Pi CM4 (RK3566) + Orange Pi CM4 Base Board, running Armbian / Debian 12 Bookworm (aarch64).
-- **Audio input (USB):** DJI Mic Series Mobile Receiver (USB-C, `idVendor=2ca3`).
+- **Audio input (USB):** DJI Mic Series Mobile Receiver (USB-C, `idVendor=2ca3`), or any other USB audio input.
   - TX1 = DJI Mic 2 (Ch 1 / Left), TX2 = DJI Mic Mini (Ch 2 / Right).
   - Later: a second receiver for 4 channels. Each receiver is identified by its USB port path (`/dev/snd/by-path/...`).
 - **Wired timecode (LTC):** Deity TC-1 `A-OUT` (mic level), through a TRRS-to-TRS splitter into the Base Board's RK809 3.5 mm mic input.
@@ -125,7 +174,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - On Linux, **ALSA is the lowest-latency path**: PipeWire, JACK and PulseAudio all run on top of it. Open the `hw:` device directly, not `default` or `plughw`, and leave out PipeWire and JACK.
 - ALSA is rarely the bottleneck. What sets latency:
   - **Buffer size** (period size × periods), the biggest knob. For example, 2 × 64 frames at 48 kHz ≈ 2.7 ms, set with `cpal::BufferSize::Fixed`.
-  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns. On Linux Wildtrack sets it itself in the audio thread's first callback (cpal's `realtime` feature does nothing there without D-Bus and rtkit), and warns in the events when it is refused. The user needs RT rights: membership of the `audio` group plus `@audio - rtprio 95` in `/etc/security/limits.d/` (`scripts/pi-setup.sh` sets both).
+  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns. On Linux Wildtrack sets it itself in the audio thread's first callback (cpal's `realtime` feature does nothing there without D-Bus and rtkit), and warns in the events when it is refused. The user needs RT rights: membership of the `audio` group plus `@audio - rtprio 95` in `/etc/security/limits.d/`. On kernels with `CONFIG_RT_GROUP_SCHED` (the Rockchip ones) a process inside a systemd cgroup is still refused unless `kernel.sched_rt_runtime_us = -1`. `scripts/pi-setup.sh` sets all three.
   - **USB audio** works in 1 ms packets, and the receiver buffers internally. We do not control either.
   - **The wireless link** from TX to the DJI receiver. This is probably by far the largest delay; the exact figure is unknown.
 - **Recording** does not depend on latency, only on tying every sample exactly to timecode (LTC ↔ sample counter).
@@ -139,16 +188,12 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
   3. It reports battery, charging state and live input level for each TX, through status pushes.
 - The settings stay on the receiver after unplugging. We still check stereo mode on every attach.
 - The crate reads the receiver's gain but cannot set it. GM350234's tool shows the Mobile Receiver does accept gain writes; adding that is future work (lavdeck, GPL-3.0, may be a code source).
-- **Plan:** use the `protocol` and `device` crates from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`) instead of writing our own `rusb` code. Its `PROTOCOL.md` is the reference.
+- Control goes through the `device` crate from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`); its `PROTOCOL.md` is the reference.
 
-### 2. Deity TC-1 LTC (wired)
-- The TC-1 `A-OUT` carries an LTC signal at mic level. It goes into the RK809 mic input, captured via `cpal` (ALSA on Linux) at 48 kHz.
-- Decode the LTC frames into SMPTE `HH:MM:SS:FF` and frame rate, using an existing crate. Candidates:
-  - `timecode-tools`: MIT, no dependencies, recent.
-  - `x42ltc`: a wrapper around libltc, which is proven in Ardour. LGPL; last updated in 2023.
-  - `ltc`: BSD, from 2020.
-- Tie each decoded frame to the audio sample counter, so timecode maps exactly to sample positions.
-- **First hardware test:** run Koxuvar/ltc-lab (built with `--features live`) on the Orange Pi with the TC-1 plugged into the mic input. This proves the signal chain before we write any code. ltc-lab has no license, so we use it as a tool and reference only and do not copy its code.
+### 2. LTC (wired)
+- Any input channel can carry LTC; on the Orange Pi that is the Base Board's RK809 mic input, fed from the timecode box's mic-level output. It is captured via `cpal` (ALSA on Linux) at 48 kHz, on its own input or as a channel of the main one.
+- Decoding, lock/jump/loss tracking and the sample→timecode regression come from `timecode-tools` (MIT). On top of that Wildtrack measures the real frame rate from frame spacing (see File format).
+- Each decoded frame is tied to the audio sample counter, so timecode maps exactly to sample positions. Decoding runs on a normal thread fed from a ring buffer, never in the audio callback.
 
 ### 3. Atomos UltraSync BLUE (BLE)
 - **Source:** [neoguerrero.com – wireless timecode build notes](https://neoguerrero.com/build-notes/wireless-timecode), Aug 2025, updated Feb 2026. It has no code and no byte layouts. There is no public SDK: Atomos licenses the protocol to manufacturers as AirGlu BT.
@@ -186,16 +231,21 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 1. **Real-time safety:** inside the audio callbacks, never allocate memory, lock a mutex, touch the disk or log. Use lock-free SPSC ring buffers (`ringbuf`) to hand data to other threads.
 2. **The recorder never waits for a user interface.** An engine thread (`src/engine.rs`) owns the recorder, ticks it every 20 ms and publishes copies of its state; the terminal UI and the web GUI only read the latest copy and queue commands. A hung SSH session or a slow browser cannot cost audio, and a screen showing state older than a second says so. Disk and storage calls run on their own threads for the same reason.
 3. **Resilience:** reconnect over BLE automatically and freewheel meanwhile. Detect DJI receiver detach/attach and re-apply Stereo mode.
-4. **Service:** take CLI flags (`--audio-device`, `--rec-dir`, `--headless`, …) and ship a systemd unit that boots into standby in under 10 seconds.
+4. **Service:** everything is a CLI flag or a setting; `--headless` plus a systemd unit (`scripts/pi-service.sh`) bring the recorder up in standby from boot.
 
 ---
 
 ## Milestones
 
-- [ ] **Phase 1, audio + LTC:** base setup, LTC chain test, capture, DJI control, LTC decoder, TUI on live data (D1–D6).
-- [x] SSH terminal UI with simulated devices (`--demo`).
-- [ ] **Phase 2, BLE timecode:** protocol capture, BLE client, TUI on live data (D7–D9).
-- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction (D10–D14), web GUI (D16). Option: Deity TC-2 over Bluetooth (D17).
+- [x] LTC decoding tied to the sample clock, with frame rate measurement and freewheel.
+- [x] BWF/RF64 writer with `bext` and `iXML`, redundant destinations, recovery from lost inputs.
+- [x] Terminal UI over SSH, with a demo mode.
+- [x] BLE timecode from the UltraSync BLUE.
+- [x] Web GUI: control, settings, scene/take, file download.
+- [x] systemd service.
+- [ ] Headphone monitoring.
+- [ ] Hardware display and buttons.
+- [ ] Drift correction for long takes with LTC on a separate input (D14).
 
 Deliverables with acceptance criteria and open decisions: [docs/DELIVERABLES.md](docs/DELIVERABLES.md).
 

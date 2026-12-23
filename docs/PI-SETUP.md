@@ -46,6 +46,8 @@ ssh -t user@pi ./pi-setup.sh
 
 Wildtrack asks for real-time scheduling (`SCHED_FIFO`, priority 70) for its audio threads itself, the first time each one runs. That needs the right the setup script grants: membership of the `audio` group plus the `rtprio 95` limit, both of which only apply to logins made afterwards. If it is refused, the events show `no real-time priority (Operation not permitted)`; recording still works, but small buffers will then drop audio under load.
 
+On kernels built with `CONFIG_RT_GROUP_SCHED` (the Orange Pi's Rockchip kernel is one) that is not enough: every login and every systemd service sits in a cgroup with the cpu controller on, and such a cgroup gets no real-time budget, so the request is refused anyway. The setup script therefore also sets `kernel.sched_rt_runtime_us = -1` (in `/etc/sysctl.d/90-wildtrack-rt.conf`), which switches the kernel's real-time bandwidth limit off. Check with `ps -eLo cls,rtprio,comm | grep cpal`: the audio threads show `FF 70`.
+
 ## 3. Build Wildtrack on the Pi
 
 On the **Mac**:
@@ -70,6 +72,19 @@ Detach with `Ctrl-b d`; after a dropped connection log in again and run the same
 Without tmux a take is still safe: when the terminal goes away during a take, Wildtrack keeps recording without a screen and ends when the take does. There is then no way to get the screen back; stop the take cleanly with `pkill wildtrack` from a new login. With no take running it simply exits.
 
 Every event is also written to `~/.local/state/wildtrack/events.log` (change with `--log`), with date and time. Read it after a session, or follow it from a second login with `tail -f`.
+
+### Run it as a service
+
+For use in the field, without a laptop: Wildtrack then starts at boot without a screen (`--headless`) and is steered from the web GUI. Copy the script to the Pi (`deploy.sh` puts `scripts/` in `~/wildtrack`) and run, as the user Wildtrack should run as:
+
+```sh
+sudo ~/wildtrack/scripts/pi-service.sh install --pin 2468                       # web GUI on every interface, port 8080
+sudo ~/wildtrack/scripts/pi-service.sh install --pin 2468 --web 192.168.4.1:8080  # on the recorder's own wifi only
+sudo ~/wildtrack/scripts/pi-service.sh status
+sudo ~/wildtrack/scripts/pi-service.sh remove
+```
+
+This writes `/etc/systemd/system/wildtrack.service` and `/etc/default/wildtrack` (PIN, address and extra options, readable by root only), enables the service and starts it. Everything else comes from `~/.config/wildtrack/config.toml`, which the web GUI writes. The service stops with SIGTERM, which ends a running take cleanly, and restarts after a crash. Stop the service before starting Wildtrack by hand in tmux: two copies cannot open the same audio input. Messages of the service itself: `journalctl -u wildtrack`; the events stay in `events.log`.
 
 ### Web GUI
 

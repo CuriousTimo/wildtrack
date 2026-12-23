@@ -115,6 +115,12 @@ struct Cli {
     #[arg(long, value_name = "PIN", requires = "web", value_parser = web::parse_pin)]
     web_pin: Option<String>,
 
+    /// Run without the terminal UI, as a system service: the recorder runs
+    /// until SIGTERM or SIGINT and is steered from the web GUI. With --web it
+    /// needs --web-pin, as there is no screen to show a random PIN on.
+    #[arg(long)]
+    headless: bool,
+
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -226,8 +232,12 @@ fn main() -> ExitCode {
 
 /// The recorder (or the demo) with its screen, and the web GUI when asked for.
 fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
+    if cli.headless && cli.web.is_some() && cli.web_pin.is_none() {
+        return Err("--headless with --web needs --web-pin: there is no screen to show a random PIN on".into());
+    }
     let signals = tui::Signals::install()?;
     let demo = cli.demo;
+    let headless = cli.headless;
     let mut cli = cli;
     let web_pin = match (cli.web, cli.web_pin.take()) {
         (Some(addr), Some(pin)) => Some((addr, pin)),
@@ -248,7 +258,11 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
                 true => format!("port {}, every network interface", at.port()),
                 false => format!("http://{at}"),
             };
-            engine.remote().note(Level::Info, format!("Web GUI on {place} (PIN: bottom right of this screen)"));
+            let pin_at = match headless {
+                true => "PIN as given with --web-pin",
+                false => "PIN: bottom right of this screen",
+            };
+            engine.remote().note(Level::Info, format!("Web GUI on {place} ({pin_at})"));
             // The PIN is shown, never logged.
             footer = Some(format!("web :{} PIN {pin}", at.port()));
             Some(web)
@@ -259,6 +273,15 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
             None
         }
     });
+    if headless {
+        // Stderr goes to the service's journal; the PIN stays out of it.
+        let web = footer.as_deref().map_or("no web GUI", |f| f.split(" PIN").next().unwrap_or(f));
+        let _ = writeln!(std::io::stderr(), "wildtrack: running headless ({web}); stop with SIGTERM");
+        while !signals.quit.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Ok(true);
+    }
     match tui::run(&mut engine, &signals, footer.as_deref()) {
         Ok(tui::Exit::Quit) => Ok(true),
         // The screen is gone (SSH closed, terminal error); a take is not.
