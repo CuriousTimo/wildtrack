@@ -16,6 +16,9 @@ pub const MAX_EVENTS: usize = 200;
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub recording: Option<Recording>,
+    /// A take ended because the input went away; recording resumes in a new
+    /// take when the input is back.
+    pub rec_waiting: bool,
     pub next_take: u32,
     /// Remaining recording time on the target storage, when known.
     pub storage_left_secs: Option<u64>,
@@ -40,6 +43,8 @@ pub struct Snapshot {
 pub struct Recording {
     pub take: u32,
     pub started: Instant,
+    /// Audio was lost during this take (dropped samples or input gaps).
+    pub holes: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +83,11 @@ pub struct TcSource {
     pub lock: TcLock,
     pub timecode: Option<Timecode>,
     pub rate: FrameRate,
+    /// `rate` is a guess: 24 and 23.976 (30 and 29.97) look the same until
+    /// the frame spacing has been measured.
+    pub rate_assumed: bool,
+    /// How long the source has been freewheeling.
+    pub free_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +130,8 @@ pub struct DestStatus {
     /// Remaining recording time at the current format.
     pub free_secs: Option<u64>,
     pub state: DestState,
+    /// Why it is unavailable, e.g. "not mounted"; empty otherwise.
+    pub note: String,
 }
 
 #[derive(Clone, Debug)]
@@ -185,12 +197,21 @@ mod tests {
     use super::*;
 
     fn src(name: &'static str, lock: TcLock, tc: bool) -> TcSource {
-        TcSource { name, device: "", lock, timecode: tc.then(|| Timecode::from_frames(0, 25)), rate: FrameRate::FPS_25 }
+        TcSource {
+            name,
+            device: "",
+            lock,
+            timecode: tc.then(|| Timecode::from_frames(0, 25)),
+            rate: FrameRate::FPS_25,
+            rate_assumed: false,
+            free_secs: None,
+        }
     }
 
     fn snap(ltc: TcSource, ble: TcSource) -> Snapshot {
         Snapshot {
             recording: None,
+            rec_waiting: false,
             next_take: 1,
             storage_left_secs: None,
             rec_dir: String::new(),

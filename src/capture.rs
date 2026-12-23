@@ -6,9 +6,9 @@
 //! no locks, no I/O, no logging. Everything else happens on the reader side.
 
 use std::error::Error;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -30,7 +30,7 @@ pub struct CaptureConfig {
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { device: None, sample_rate: 48_000, channels: None, buffer_frames: None, ring_secs: 2.0 }
+        Self { device: None, sample_rate: 48_000, channels: None, buffer_frames: None, ring_secs: 10.0 }
     }
 }
 
@@ -47,6 +47,9 @@ pub struct Stats {
     /// Stream errors reported by the backend.
     pub errors: AtomicU64,
     pub callbacks: AtomicU64,
+    /// When the last block arrived, in ns after [`Capture::epoch`]; written
+    /// after the block is in the ring buffer.
+    last_block_ns: AtomicU64,
 }
 
 pub struct Capture {
@@ -58,9 +61,31 @@ pub struct Capture {
     /// Interleaved `f32` samples; always whole frames.
     pub consumer: rtrb::Consumer<f32>,
     pub stats: Arc<Stats>,
-    /// Last backend error message (written outside the data callback).
-    pub last_error: Arc<Mutex<Option<String>>>,
+    /// Backend errors, moved here without allocating or locking: ALSA reports
+    /// them from the real-time thread.
+    errors: rtrb::Consumer<cpal::Error>,
+    epoch: Instant,
     _stream: cpal::Stream,
+}
+
+impl Capture {
+    /// The next backend error, if any.
+    pub fn take_error(&mut self) -> Option<cpal::Error> {
+        self.errors.pop().ok()
+    }
+
+    /// Samples ready to read, and when the last of them arrived. Two streams
+    /// read in the same tick differ by up to a block; this tells how much.
+    pub fn available(&self) -> (usize, Instant) {
+        loop {
+            let before = self.stats.last_block_ns.load(Ordering::Acquire);
+            let slots = self.consumer.slots();
+            // Retry when a block came in between; callbacks are ms apart.
+            if self.stats.last_block_ns.load(Ordering::Acquire) == before {
+                return (slots, self.epoch + Duration::from_nanos(before));
+            }
+        }
+    }
 }
 
 /// One input device as `wildtrack devices` lists it.
@@ -160,15 +185,16 @@ pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
     let ring_frames = ((rate as f32 * cfg.ring_secs) as usize).max(1024);
     let (producer, consumer) = rtrb::RingBuffer::new(ring_frames * channels as usize);
     let stats = Arc::new(Stats::default());
-    let last_error = Arc::new(Mutex::new(None));
-    let writer = Writer::new(producer, stats.clone(), channels, rate);
+    let (error_tx, errors) = rtrb::RingBuffer::new(16);
+    let epoch = Instant::now();
+    let writer = Writer::new(producer, stats.clone(), channels, rate, epoch);
 
     let format = supported.sample_format();
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, config, writer, &stats, &last_error),
-        SampleFormat::I32 => build::<i32>(&device, config, writer, &stats, &last_error),
-        SampleFormat::I24 => build::<I24>(&device, config, writer, &stats, &last_error),
-        SampleFormat::I16 => build::<i16>(&device, config, writer, &stats, &last_error),
+        SampleFormat::F32 => build::<f32>(&device, config, writer, &stats, error_tx),
+        SampleFormat::I32 => build::<i32>(&device, config, writer, &stats, error_tx),
+        SampleFormat::I24 => build::<I24>(&device, config, writer, &stats, error_tx),
+        SampleFormat::I16 => build::<i16>(&device, config, writer, &stats, error_tx),
         other => return Err(format!("unsupported sample format {other:?}").into()),
     }?;
     stream.play()?;
@@ -181,7 +207,8 @@ pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
         buffer,
         consumer,
         stats,
-        last_error,
+        errors,
+        epoch,
         _stream: stream,
     })
 }
@@ -191,23 +218,19 @@ fn build<T>(
     config: StreamConfig,
     mut writer: Writer,
     stats: &Arc<Stats>,
-    last_error: &Arc<Mutex<Option<String>>>,
+    mut errors: rtrb::Producer<cpal::Error>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let stats = stats.clone();
-    let last_error = last_error.clone();
     device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], info| writer.write(data, info.timestamp().capture),
-        // Not the data callback: errors are rare and may allocate here.
         move |err| {
             stats.errors.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut slot) = last_error.lock() {
-                *slot = Some(err.to_string());
-            }
+            let _ = errors.push(err); // full: `stats.errors` still counts it
         },
         None,
     )
@@ -220,11 +243,12 @@ struct Writer {
     channels: usize,
     sample_rate: u32,
     expected_next: Option<StreamInstant>,
+    epoch: Instant,
 }
 
 impl Writer {
-    fn new(producer: rtrb::Producer<f32>, stats: Arc<Stats>, channels: u16, sample_rate: u32) -> Self {
-        Self { producer, stats, channels: channels as usize, sample_rate, expected_next: None }
+    fn new(producer: rtrb::Producer<f32>, stats: Arc<Stats>, channels: u16, sample_rate: u32, epoch: Instant) -> Self {
+        Self { producer, stats, channels: channels as usize, sample_rate, expected_next: None, epoch }
     }
 
     fn write<T>(&mut self, data: &[T], capture: StreamInstant)
@@ -256,6 +280,7 @@ impl Writer {
         }
         self.stats.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.stats.callbacks.fetch_add(1, Ordering::Relaxed);
+        self.stats.last_block_ns.store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
     }
 }
 
@@ -292,7 +317,7 @@ mod tests {
     fn writer(capacity_frames: usize, channels: u16) -> (Writer, rtrb::Consumer<f32>, Arc<Stats>) {
         let (p, c) = rtrb::RingBuffer::new(capacity_frames * channels as usize);
         let stats = Arc::new(Stats::default());
-        (Writer::new(p, stats.clone(), channels, 48_000), c, stats)
+        (Writer::new(p, stats.clone(), channels, 48_000, Instant::now()), c, stats)
     }
 
     fn at_ms(ms: u64) -> StreamInstant {

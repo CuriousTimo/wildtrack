@@ -228,6 +228,11 @@ impl BleClock {
         Some(frames + elapsed * self.rate.fps())
     }
 
+    /// Time since the last notification that carried a timecode.
+    pub fn since_jam(&self, now: Instant) -> Option<Duration> {
+        self.last_jam.map(|t| now.saturating_duration_since(t))
+    }
+
     pub fn now(&self, now: Instant) -> (TcLock, Option<Timecode>) {
         let Some(frames) = self.frames_at(now) else {
             return (TcLock::NoSignal, None);

@@ -2072,6 +2072,7 @@ dependencies = [
  "hound",
  "ratatui",
  "rtrb",
+ "rustix 1.1.7",
  "timecode-tools",
  "tokio",
  "uuid 1.30.0",

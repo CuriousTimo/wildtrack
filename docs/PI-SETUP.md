@@ -9,7 +9,7 @@
 | **M.2 NVMe SSD (optional)** | Second recording destination | The Base Board has an M.2 M-key slot (SATA3 or PCIe 2.0 NVMe). 2230 and 2242 fit with a screw; a 2280 works but cannot be screwed down, so not for the field. Fast and robust, but not removable: copy takes off over the network or USB. |
 
 - **Redundancy:** repeat `--rec-dir` to write every take to several drives at once, for example the NVMe and the SD card. One failing does not stop the take on the others.
-- **Mount first.** If a card is not mounted, its mount point is just an empty folder on the eMMC, and Wildtrack records there without noticing. Check with `findmnt /media/sd` before a session.
+- **Mount under `/media`, `/mnt` or `/run/media`.** If a card is not mounted, its mount point is just an empty folder on the eMMC. For a `--rec-dir` under those folders Wildtrack checks that a drive is really mounted there: otherwise the destination shows `not mounted` and REC skips it. A folder elsewhere (such as `/recordings`) is taken as it is.
 
 - **SD over USB stick.** The USB bus also carries the DJI receiver. A stick sticks out, and it can drop off on a bump or when power sags. Use a "high endurance" or "video" class microSD card (V30 or better).
 - **File system:** **exFAT** reads directly on the Mac, in Finder and in DaVinci Resolve. It has no journal, so a power cut can damage the file system. Wildtrack fsyncs periodically to limit the damage. **ext4** survives power cuts better, but the Mac cannot read it without extra software. **Start with exFAT** for the convenience.
@@ -66,6 +66,7 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 | D6: live UI | `wildtrack --audio-device <DJI> --ltc-device <rk809> --ltc-channel 1 --buffer 128` | Meters move, LTC shows LOCK; pulling the TC-1 cable gives FREE. |
 | D10: record | In the live UI press `r`, talk into both mics for ~20 s, press `r` again (add `--rec-dir` for the SD card or stick) | `STOP T001_…wav: N frames` in the events. |
 | D10: redundancy | Run with two `--rec-dir` (SD + stick or NVMe), press `r`, pull the SD card after ~10 s, wait, press `r` | `Destination … failed` and `Take continues on 1 destination`; the other file is complete and the pulled one plays up to the pull. |
+| D10: input lost | During a take, unplug the DJI receiver, wait for `INPUT LOST`, plug it back in | The take is closed and a new take starts by itself when the receiver is back. Press `r` while waiting to cancel that. |
 | D10: Resolve | Copy the take to the Mac, import it into DaVinci Resolve next to Ninja V footage of the same moment, then *Auto Sync Audio → Based on Timecode* | The clip's start TC matches the event log; it lines up with the video. Track names come from the TX names. |
 | D3: long run | `wildtrack capture -d <DJI> -b 128 -s 1800` | 30 minutes, `CLEAN`. If not, try `-b 256`. |
 | D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |

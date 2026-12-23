@@ -91,7 +91,16 @@ fn draw(f: &mut Frame, s: &Snapshot) {
 fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
     let state = match &s.recording {
         Some(rec) => Span::styled(
-            format!(" ● REC T{:03}  {} ", rec.take, hms(rec.started.elapsed().as_secs())),
+            format!(
+                " ● REC T{:03}  {} {}",
+                rec.take,
+                hms(rec.started.elapsed().as_secs()),
+                if rec.holes { "· AUDIO LOST " } else { "" }
+            ),
+            Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        None if s.rec_waiting => Span::styled(
+            " ■ INPUT LOST · resumes when it is back ",
             Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
         ),
         None => {
@@ -121,7 +130,15 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
 
     let (title, color, tc) = match s.master() {
         Some(m) => (
-            format!(" TC · {} ({}) · {} fps · {} ", m.name, m.device, m.rate.label(), m.lock.label()),
+            format!(
+                " TC · {} ({}) · {}{} fps · {}{} ",
+                m.name,
+                m.device,
+                m.rate.label(),
+                if m.rate_assumed { "?" } else { "" },
+                m.lock.label(),
+                m.free_secs.map_or_else(String::new, |s| format!(" {}", age(s)))
+            ),
             lock_color(m.lock),
             m.timecode,
         ),
@@ -134,7 +151,7 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
         Row::new(vec![
             Span::raw(src.name),
             Span::raw(src.timecode.map_or("--:--:--:--".into(), |t| t.to_string())),
-            Span::raw(src.rate.label()),
+            Span::raw(format!("{}{}", src.rate.label(), if src.rate_assumed { "?" } else { "" })),
             Span::styled(src.lock.label(), Style::new().fg(lock_color(src.lock)).add_modifier(Modifier::BOLD)),
             Span::styled(src.device, dim()),
         ])
@@ -151,7 +168,7 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
         [
             Constraint::Length(4),
             Constraint::Length(11),
-            Constraint::Length(6),
+            Constraint::Length(7),
             Constraint::Length(5),
             Constraint::Min(0),
         ],
@@ -264,6 +281,7 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
         };
         let detail = match (dest.state, dest.free_secs) {
             (DestState::Failed, _) => "FAILED".to_string(),
+            (DestState::Unavailable, _) if !dest.note.is_empty() => dest.note.clone(),
             (DestState::Unavailable, _) => "not writable".to_string(),
             (DestState::Recording, Some(secs)) => format!("REC {}", storage(secs)),
             (_, Some(secs)) => storage(secs),
@@ -426,6 +444,15 @@ fn hms(secs: u64) -> String {
 fn tail(path: &str, max: usize) -> String {
     let n = path.chars().count();
     if n <= max { path.to_string() } else { format!("…{}", path.chars().skip(n - max + 1).collect::<String>()) }
+}
+
+/// Short age: "45s", "12m", "3h05m".
+fn age(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => storage(secs),
+    }
 }
 
 fn storage(secs: u64) -> String {

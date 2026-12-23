@@ -10,6 +10,7 @@ mod ltc_file;
 mod meters;
 mod recorder;
 mod state;
+mod storage;
 mod timecode;
 mod tui;
 

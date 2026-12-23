@@ -127,7 +127,7 @@ pub fn capture(args: CaptureArgs) -> Result<bool, Box<dyn Error>> {
                 s.gaps.load(Ordering::Relaxed),
                 s.errors.load(Ordering::Relaxed),
             );
-            if let Some(err) = cap.last_error.lock().ok().and_then(|mut e| e.take()) {
+            while let Some(err) = cap.take_error() {
                 println!("        stream error: {err}");
             }
             last_frames = frames;

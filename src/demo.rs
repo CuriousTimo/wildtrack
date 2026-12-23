@@ -49,6 +49,7 @@ impl Demo {
         let rate = FrameRate::FPS_25;
         let mut snap = Snapshot {
             recording: None,
+            rec_waiting: false,
             next_take: 1,
             storage_left_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
             rec_dir: "/recordings".into(),
@@ -63,8 +64,24 @@ impl Demo {
                     clipped: false,
                 })
                 .collect(),
-            ltc: TcSource { name: "LTC", device: "Deity TC-1", lock: TcLock::Locked, timecode: None, rate },
-            ble: TcSource { name: "BLE", device: "UltraSync BLUE", lock: TcLock::Locked, timecode: None, rate },
+            ltc: TcSource {
+                name: "LTC",
+                device: "Deity TC-1",
+                lock: TcLock::Locked,
+                timecode: None,
+                rate,
+                rate_assumed: false,
+                free_secs: None,
+            },
+            ble: TcSource {
+                name: "BLE",
+                device: "UltraSync BLUE",
+                lock: TcLock::Locked,
+                timecode: None,
+                rate,
+                rate_assumed: false,
+                free_secs: None,
+            },
             ltc_ble_offset_ms: None,
             dji: DjiStatus {
                 connected: true,
@@ -81,6 +98,7 @@ impl Demo {
                 path: "/recordings".into(),
                 free_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
                 state: DestState::Ready,
+                note: String::new(),
             }],
             events: VecDeque::new(),
             demo: true,
@@ -224,7 +242,7 @@ impl Demo {
                     None => format!("REC T{take:03} without timecode"),
                 };
                 self.snap.push_event(Level::Info, msg);
-                self.snap.recording = Some(Recording { take, started: Instant::now() });
+                self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
             }
             Some(rec) => {
                 let secs = rec.started.elapsed().as_secs();

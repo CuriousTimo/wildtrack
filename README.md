@@ -39,7 +39,9 @@ wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 12
 
 This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. `--ble` connects to the UltraSync BLUE, but its timecode cannot be decoded until the byte layout is captured (D7).
 
-**Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time.
+**Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails or hangs mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time, or why it cannot be used (`not mounted`, `read-only`, …).
+
+**If the audio input goes away during a take** (receiver unplugged), the take is closed, the header shows `INPUT LOST`, and recording resumes in a new take when the input is back. Lost audio (ring buffer overflow, input gaps, a disk that is too slow) is reported in the events and flagged in the header as `AUDIO LOST`.
 
 ## Hardware test commands
 
@@ -149,10 +151,13 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ### 4. File format
 - Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
+- The take's stamp is the timecode at the moment its first sample arrived. Where it came from (`LTC locked`, `BLE freewheeling, 340 s without signal`, `none, system clock`) is written into the `bext` description and an iXML `NOTE`. Freewheel has no time limit: a stamp that has drifted a frame is more use than none, but REC warns and the UI shows how long the source has been gone.
+- LTC cannot tell 24 from 23.976 (or 30 from 29.97) by its bits; Wildtrack measures the frame spacing for 2 s. Until then the UI shows the rate with a `?`, and a take started in that window logs an error.
+- With LTC on its own input (RK809), LTC and audio run on different clocks. The stamp is corrected for when each stream's last sample arrived, which leaves the difference in device latency (a few ms, not measured). Drift during a long take is not corrected yet (D14).
 - Sample format (`--format`): **`int24`** (default) or **`float32`**. Float keeps peaks above 0 dBFS, but only when the input itself delivers float, as 32-bit float mics and receivers do. The DJI receiver and the RK809 deliver 24-bit integer, so for them float only makes files a third larger. In `int24`, overs are clipped to full scale (never wrapped). The header shows the active format.
 - `bext`: `time_reference` (samples since midnight at 48 kHz), `origination_date`/`origination_time`.
 - `iXML`: frame rate, track names, project/tape metadata.
-- Flush and fsync periodically, so a power loss never corrupts a recording.
+- The writer fsyncs every second and the chunk sizes are kept current, so a power loss leaves a playable file up to the last second. Files grow past 4 GiB as RF64 (tested with 4.5 GB files, read back by macOS).
 
 ---
 

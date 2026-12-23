@@ -16,6 +16,7 @@ futures-util = "0.3.34"
 hound = "3.5.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 rtrb = "0.4.1"
+rustix = { version = "1.1.7", features = ["fs"] }
 timecode-tools = "0.1.0"
 tokio = { version = "1.55.0", features = ["rt", "macros", "time"] }
 uuid = "1.30.0"
