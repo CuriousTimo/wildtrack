@@ -213,13 +213,13 @@ On shared wifi anyone can find the recorder's address. The risks, worst first: s
 
 **Recommendation:** own wifi with a password, plus the PIN, for the first version.
 
-## 9. Decisions for the owner
+## 9. Decisions (owner, 2026-12-23)
 
-1. **Network:** own wifi, existing networks, or both? This decides whether HTTPS is needed.
-2. **Who may stop a take:** anyone with the PIN, or separate watch and control roles?
-3. **Hold to stop:** is about one second right, also with gloves?
-4. **Start:** is a single tap fine, or should REC be protected too?
-5. **Lost audio input:** should a take keep ending, or continue with silence until the receiver is back?
-6. **Order:** may the engine-thread change come first, before any web code?
+1. **Network:** the recorder makes its own wifi with a password, and the page asks for a PIN. No existing or open networks in the first version, so plain HTTP is acceptable. Whether the board's wifi can run an access point well is still unverified.
+2. **Who may stop a take:** anyone with the PIN. No separate watch and control roles.
+3. **Hold to stop:** about one second.
+4. **Start:** a single tap.
+5. **Lost audio input:** as the recorder does now: the take ends, and recording resumes in a new take when the input is back.
+6. **Order:** the engine-thread change comes first, before any web code.
 
 Left out on purpose: listening in the browser, file download, changing settings and gain.
