@@ -46,31 +46,44 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ## Technical notes
 
-### 1. DJI USB-C Mobile Receiver (`idVendor=2ca3`)
-- Shows up as a 2-channel 48 kHz USB Audio Class capture device.
-- Out of the box the screenless receiver sends a mono mix. On startup and on every attach, send the reverse-engineered vendor/HID control packet. References: `chriscz/dji-mic-control`, `caballeropedro/dji-mic`. The packet:
-  1. Forces **Stereo** mode, so TX1 is alone on Left and TX2 alone on Right.
-  2. Reads and sets receiver gain (−12 to +12 dB) and polls TX battery and RF link status.
+### 1. DJI USB-C Mobile Receiver (`2ca3:4011`)
+- Shows up as a 2-channel 48 kHz USB Audio Class capture device. The audio is on interface MI_01; the vendor control interface is MI_06.
+- Out of the box the screenless receiver sends a mono mix. The control protocol is already reverse-engineered:
+  1. **Stereo tracking** puts TX1 alone on Left and TX2 alone on Right.
+  2. It reads and sets the receiver gain (−12 / −6 / 0 / +6 / +12 dB).
+  3. It reports battery, charging state and live input level for each TX, through status pushes.
+- The settings stay on the receiver after unplugging. We still check stereo mode on every attach.
+- **Plan:** use the `protocol` and `device` crates from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`) instead of writing our own `rusb` code. Its `PROTOCOL.md` is the reference.
 
 ### 2. Deity TC-1 LTC (wired)
 - The TC-1 `A-OUT` carries an LTC signal at mic level. It goes into the RK809 mic input, captured with ALSA at 48 kHz.
-- Decode the LTC frames into SMPTE `HH:MM:SS:FF` and frame rate. Candidates: `oximedia-timecode`, or a small custom biphase-mark decoder.
+- Decode the LTC frames into SMPTE `HH:MM:SS:FF` and frame rate, using an existing crate. Candidates:
+  - `timecode-tools`: MIT, no dependencies, recent.
+  - `x42ltc`: a wrapper around libltc, which is proven in Ardour. LGPL; last updated in 2023.
+  - `ltc`: BSD, from 2020.
 - Tie each decoded frame to the audio sample counter, so timecode maps exactly to sample positions.
+- **First hardware test:** run Koxuvar/ltc-lab (built with `--features live`) on the Orange Pi with the TC-1 plugged into the mic input. This proves the signal chain before we write any code. ltc-lab has no license, so we use it as a tool and reference only and do not copy its code.
 
 ### 3. Atomos UltraSync BLUE (BLE)
+- **Source:** [neoguerrero.com – wireless timecode build notes](https://neoguerrero.com/build-notes/wireless-timecode), Aug 2025, updated Feb 2026. It has no code and no byte layouts. There is no public SDK: Atomos licenses the protocol to manufacturers as AirGlu BT.
 - BlueZ via `btleplug` on `tokio`.
-- GATT, still **to be verified on hardware**:
+- GATT, from the source above, still **to be verified on hardware**:
   - Timecode service: `9383b854-8bee-11e7-bb31-be2e44b06b34`
   - Primary timecode (notify, read): `9383b110-8bee-11e7-bb31-be2e44b06b34`
   - Frame count / config (read, write): `9383b110-8bee-11e7-bb79-be2e44b06b34`
   - Secondary timecode / status (notify, read): `ce8dadf8-b7e0-4d9e-94cd-43f84803b361`
   - Status / sync (notify, read): `0252db82-f8a8-4874-b5cd-e65b7b3309b9`
-- Handshake: read the frame count / config characteristic **before** subscribing to the primary timecode notifications.
+  - The device name sits in a custom CTRL characteristic (`0x000F`), not in the advertising data.
+- Initialization order: read frame count / config → read the device name → subscribe to the primary timecode. Without the frame count read first, timecode is unreliable.
+- **Pairing:** a custom three-way handshake (CCID → BCID → Accept). The BCID is a persistent 4-byte identifier; early reads can return zeros, so retry with a delay. **If not paired, the BLUE stops after 10 packets.** The UltraSync Bluetooth menu must be open while pairing. The source also claims it has to stay open while streaming, citing the manual; that needs checking.
+- Each notification carries H/M/S/F, frame rate configuration and status flags. **The byte layout of the pairing messages and the timecode payload is unknown.** We have to capture it from our own BLUE, with PacketLogger or a sniffer while the official UltraSync BlueSlate app on the Mac is connected.
+- Treat each notification as a jam point: freewheel locally in between and apply a fixed latency offset.
 - Tie each frame to `std::time::Instant` to absorb BLE jitter. Freewheel if the connection drops, and reconnect automatically.
 - Phase 2: a software PLL / adaptive resampler (`rubato`) to correct crystal drift in long takes.
+- Idea for later: **act as an UltraSync BLUE** (BLE peripheral, `bluer`) so TC-1 timecode can reach an iPhone app. That needs the BLUE's side of the handshake too, and nobody has done it publicly yet.
 
 ### 4. File format
-- Polyphonic BWF / RF64 via `bwavfile`. Filename: `T001_YYYYMMDD_HHMMSS.wav`.
+- Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
 - `bext`: `time_reference` (samples since midnight at 48 kHz), `origination_date`/`origination_time`.
 - `iXML`: frame rate, track names, project/tape metadata.
 - Flush and fsync periodically, so a power loss never corrupts a recording.
@@ -87,9 +100,24 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ## Milestones
 
-- [ ] **1. Audio + LTC:** ALSA capture of the DJI receiver (Stereo mode via `rusb`) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
-- [ ] **2. BLE timecode:** `btleplug` connection to the UltraSync BLUE, the handshake, and a freewheeling SMPTE clock.
+- [ ] **1. Audio + LTC:** verify the TC-1 → mic input chain with ltc-lab. ALSA capture of the DJI receiver (stereo via the DJI-Mic-Control crates) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
+- [ ] **2. BLE timecode:** capture the BLUE's pairing and payload bytes, then build a `btleplug` client with the handshake, pairing and a freewheeling SMPTE clock.
 - [ ] **3. SSH terminal UI:** `ratatui` dashboard with meters, both timecode sources, device status and an event log. Grows along with milestones 1 and 2.
 - [ ] 4. BWF disk writer with `bext` + `iXML`.
 - [ ] 5. Hardware display + GPIO buttons.
 - [ ] 6. systemd service, auto-reconnect polish, drift correction.
+
+---
+
+## References
+
+| What | Where | License | Use |
+|---|---|---|---|
+| DJI receiver USB protocol + Rust crates | [ShadowBitBasher/DJI-Mic-Control](https://github.com/ShadowBitBasher/DJI-Mic-Control) | Unlicense | dependency |
+| DJI Mobile RX control (Rust, macOS) | [piedol/lavdeck](https://github.com/piedol/lavdeck) | GPL-3.0 | reference only |
+| DJI Mobile RX control (Python, Windows) | [GM350234/mic-series-mobile-receiver-control](https://github.com/GM350234/mic-series-mobile-receiver-control) | — | reference |
+| Live LTC decode TUI (Rust) | [Koxuvar/ltc-lab](https://github.com/Koxuvar/ltc-lab) | none | test tool, reference |
+| LTC library (C) | [x42/libltc](https://github.com/x42/libltc) | LGPL-3.0 | via `x42ltc` if chosen |
+| SMPTE timecode arithmetic | [opencinemac/vtc-rs](https://github.com/opencinemac/vtc-rs) | MIT | candidate |
+| UltraSync BLUE BLE notes | [neoguerrero.com](https://neoguerrero.com/build-notes/wireless-timecode) | — | protocol starting point |
+| Orange Pi CM4 40-pin table | [evgs/OrangePi-rk3566](https://github.com/evgs/OrangePi-rk3566/blob/main/doc/gpios.md) | — | pinout |
