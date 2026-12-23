@@ -114,10 +114,18 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 | What | Where | License | Use |
 |---|---|---|---|
 | DJI receiver USB protocol + Rust crates | [ShadowBitBasher/DJI-Mic-Control](https://github.com/ShadowBitBasher/DJI-Mic-Control) | Unlicense | dependency |
-| DJI Mobile RX control (Rust, macOS) | [piedol/lavdeck](https://github.com/piedol/lavdeck) | GPL-3.0 | reference only |
+| DJI Mobile RX control (Rust, macOS) | [piedol/lavdeck](https://github.com/piedol/lavdeck) | GPL-3.0 | reference; code may be reused (same license) |
 | DJI Mobile RX control (Python, Windows) | [GM350234/mic-series-mobile-receiver-control](https://github.com/GM350234/mic-series-mobile-receiver-control) | — | reference |
-| Live LTC decode TUI (Rust) | [Koxuvar/ltc-lab](https://github.com/Koxuvar/ltc-lab) | none | test tool, reference |
+| Live LTC decode TUI (Rust) | [Koxuvar/ltc-lab](https://github.com/Koxuvar/ltc-lab) | none | test tool, reference only (no code reuse) |
 | LTC library (C) | [x42/libltc](https://github.com/x42/libltc) | LGPL-3.0 | via `x42ltc` if chosen |
 | SMPTE timecode arithmetic | [opencinemac/vtc-rs](https://github.com/opencinemac/vtc-rs) | MIT | candidate |
 | UltraSync BLUE BLE notes | [neoguerrero.com](https://neoguerrero.com/build-notes/wireless-timecode) | — | protocol starting point |
 | Orange Pi CM4 40-pin table | [evgs/OrangePi-rk3566](https://github.com/evgs/OrangePi-rk3566/blob/main/doc/gpios.md) | — | pinout |
+
+---
+
+## License
+
+Wildtrack is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`); see [LICENSE](LICENSE).
+
+Code from GPL-compatible projects (Unlicense, MIT, BSD, Apache-2.0, LGPL, GPL-3.0) may be used. Projects without a license, such as ltc-lab, are reference only.
