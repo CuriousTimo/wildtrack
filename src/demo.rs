@@ -52,7 +52,7 @@ impl Demo {
             rec_waiting: false,
             next_take: 1,
             storage_left_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
-            rec_dir: "/recordings".into(),
+            rec_dir: "/media/sd".into(),
             rec_format: "24-bit",
             channels: ["CH1 DJI Mic 2", "CH2 DJI Mic Mini", "LTC in (RK809)"]
                 .into_iter()
@@ -100,7 +100,7 @@ impl Demo {
             audio_in: MicInStatus { device: "DJI receiver".into(), sample_rate: SAMPLE_RATE, open: true },
             ble_link: BleLink { connected: true, rssi_dbm: Some(-61) },
             destinations: vec![DestStatus {
-                path: "/recordings".into(),
+                path: "/media/sd".into(),
                 free_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
                 state: DestState::Ready,
                 note: String::new(),

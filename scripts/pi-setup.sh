@@ -48,10 +48,10 @@ for group in audio plugdev bluetooth; do
     fi
 done
 
-echo "==> Recording folder"
-sudo mkdir -p /recordings
-# A drive mounted there (exFAT, FAT32) has no owner to change.
-mountpoint -q /recordings || sudo chown "$USER_NAME": /recordings
+echo "==> Mount point for the microSD card (recordings never go to the eMMC)"
+# Only the empty folder: until the card is mounted here, Wildtrack shows the
+# destination as `not mounted` and records nothing to it.
+sudo mkdir -p /media/sd
 
 echo
 echo "Done. Log out and back in (or reboot) so the new groups and limits apply."

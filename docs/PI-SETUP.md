@@ -9,12 +9,12 @@
 | **M.2 NVMe SSD (optional)** | Second recording destination | The Base Board has an M.2 M-key slot (SATA3 or PCIe 2.0 NVMe). 2230 and 2242 fit with a screw; a 2280 works but cannot be screwed down, so not for the field. Fast and robust, but not removable: copy takes off over the network or USB. |
 
 - **Redundancy:** repeat `--rec-dir` to write every take to several drives at once, for example the NVMe and the SD card. One failing does not stop the take on the others.
-- **Mount under `/media`, `/mnt` or `/run/media`.** If a card is not mounted, its mount point is just an empty folder on the eMMC. For a `--rec-dir` under those folders Wildtrack checks that a drive is really mounted there: otherwise the destination shows `not mounted` and REC skips it. A folder elsewhere (such as `/recordings`) is taken as it is.
+- **Mount under `/media`, `/mnt` or `/run/media`.** If a card is not mounted, its mount point is just an empty folder on the eMMC. For a `--rec-dir` under those folders Wildtrack checks that a drive is really mounted there: otherwise the destination shows `not mounted` and REC skips it. A folder elsewhere is taken as it is, so it could be on the eMMC: keep `--rec-dir` under these folders. The default `--rec-dir` is `/media/sd`.
 
 - **SD over USB stick.** The USB bus also carries the DJI receiver. A stick sticks out, and it can drop off on a bump or when power sags. Use a "high endurance" or "video" class microSD card (V30 or better).
 - **Not FAT32.** A FAT32 card cannot hold a file larger than 4 GiB, so a take ends there (about 4 hours of 2-channel 24-bit audio, less with more channels or float). Wildtrack shows `FAT32` on the destination and warns at REC; it does not split takes. Format cards as exFAT.
 - **File system:** **exFAT** reads directly on the Mac, in Finder and in DaVinci Resolve. It has no journal, so a power cut can damage the file system. Wildtrack fsyncs periodically to limit the damage. **ext4** survives power cuts better, but the Mac cannot read it without extra software. **Start with exFAT** for the convenience.
-- **To check on the board:** whether the Base Board's microSD slot works next to the eMMC. On some compute-module boards the SD slot is disabled when the module has eMMC. If it is, record to a USB stick or to the eMMC.
+- **To check on the board:** whether the Base Board's microSD slot works next to the eMMC. On some compute-module boards the SD slot is disabled when the module has eMMC. If it is, record to a USB stick or the NVMe. Recordings never go to the eMMC.
 
 ## 1. Put the OS on the eMMC
 
@@ -38,7 +38,7 @@ scp scripts/pi-setup.sh user@pi:
 ssh -t user@pi ./pi-setup.sh
 ```
 
-(`-t` gives `sudo` a terminal to ask for the password on.) The script installs the build tools, ALSA, BlueZ, tmux and Rust, adds the udev rule for the DJI receiver, grants real-time audio rights and creates `/recordings`. It can be run again. **Log out and back in** afterwards. Then check:
+(`-t` gives `sudo` a terminal to ask for the password on.) The script installs the build tools, ALSA, BlueZ, tmux and Rust, adds the udev rule for the DJI receiver, grants real-time audio rights and creates the mount point `/media/sd` for the microSD card. It can be run again. **Log out and back in** afterwards. Then check:
 - `ulimit -r` prints 95
 - `groups` includes `audio` and `plugdev`
 

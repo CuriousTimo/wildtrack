@@ -100,7 +100,7 @@ It reports the peak level, lock/loss/jump events, the first and last timecode, t
 - **Wireless timecode (BLE):** Atomos UltraSync BLUE. It is synced over sub-GHz RF to an UltraSync ONE master clock, which also feeds the Ninja V through the Atomos TC Adapter.
 - **Monitoring:** Base Board RK809 3.5 mm TRRS headphone output.
 - **Display & controls:** to be decided (SSD1306/SH1106 I2C OLED, or an SPI TFT), plus GPIO push buttons (`REC/STOP`, `MARK`, `GAIN/MENU`).
-- **Storage:** onboard eMMC (ext4). Recordings go to `/recordings/YYYY-MM-DD/`.
+- **Storage:** the OS and Wildtrack on the onboard eMMC (ext4). Recordings go to microSD or a USB stick (`--rec-dir`), never to the eMMC: `<rec-dir>/YYYY-MM-DD/`.
 
 ### 40-pin header notes
 

@@ -57,8 +57,10 @@ struct Cli {
     buffer: Option<u32>,
 
     /// Where takes are recorded (a dated folder is created inside).
-    /// Repeat to record every take to several drives at once.
-    #[arg(long = "rec-dir", default_value = "/recordings")]
+    /// Repeat to record every take to several drives at once. The default is
+    /// the microSD card's mount point: takes never go to the eMMC, so while no
+    /// card is mounted there the destination shows `not mounted`.
+    #[arg(long = "rec-dir", default_value = "/media/sd")]
     rec_dirs: Vec<PathBuf>,
 
     /// Sample format of the recorded files. Use float32 with inputs that
