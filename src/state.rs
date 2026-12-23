@@ -37,6 +37,9 @@ pub struct Snapshot {
     pub destinations: Vec<DestStatus>,
     pub events: VecDeque<Event>,
     pub demo: bool,
+    /// The recorder has not reported for a while: everything here is old.
+    /// Set by the engine's handle, never by the recorder itself.
+    pub stalled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +237,7 @@ mod tests {
             destinations: Vec::new(),
             events: VecDeque::new(),
             demo: true,
+            stalled: false,
         }
     }
 

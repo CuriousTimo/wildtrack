@@ -90,6 +90,11 @@ fn draw(f: &mut Frame, s: &Snapshot) {
 
 fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
     let state = match &s.recording {
+        // Old data must never look live.
+        _ if s.stalled => Span::styled(
+            " ■ RECORDER NOT RESPONDING · this screen is old ",
+            Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ),
         Some(rec) => Span::styled(
             format!(
                 " ● REC T{:03}  {} {}",
@@ -520,8 +525,8 @@ mod tests {
     #[ignore]
     fn print_live_screen() {
         use crate::capture::CaptureConfig;
-        use crate::live::{Live, LiveConfig};
-        let mut live = Live::new(LiveConfig {
+        use crate::live::{Live, LiveConfig, starting_snapshot};
+        let config = LiveConfig {
             audio: CaptureConfig {
                 device: std::env::var("WILDTRACK_AUDIO").ok(),
                 buffer_frames: Some(128),
@@ -532,7 +537,8 @@ mod tests {
             rec_dirs: vec![std::env::temp_dir()],
             format: Default::default(),
             ble: None,
-        });
+        };
+        let mut live = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot()).unwrap();
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         for _ in 0..75 {

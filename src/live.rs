@@ -1,7 +1,8 @@
 //! Live source: real devices behind the TUI.
 //!
-//! The UI tick drains the capture ring buffers (lock-free, so the audio
-//! thread is never blocked), updates meters and feeds the LTC decoder.
+//! Each tick drains the capture ring buffers (lock-free, so the audio
+//! thread is never blocked), updates meters and feeds the LTC decoder. The
+//! ticks come from the engine thread (`engine.rs`), not from a UI.
 //! DJI USB polling runs on its own thread because bus scans can be slow.
 //! A stream that stops delivering audio is reopened every 2 s.
 //!
@@ -652,7 +653,15 @@ fn empty_snapshot() -> Snapshot {
         destinations: Vec::new(),
         events: Default::default(),
         demo: false,
+        stalled: false,
     }
+}
+
+/// What a UI shows until the recorder's first tick.
+pub fn starting_snapshot() -> Snapshot {
+    let mut snap = empty_snapshot();
+    snap.push_event(Level::Info, "Starting");
+    snap
 }
 
 /// One capture stream with stall detection and reopen.
@@ -1032,13 +1041,14 @@ mod tests {
         assert!((frames - 1000.5).abs() < 1e-9);
     }
 
-    /// Records a 2 s take from a real input: set WILDTRACK_AUDIO and run
-    /// with `--ignored`. The take goes to the system temp folder.
+    /// Records a 2 s take from a real input while no UI is looking: set
+    /// WILDTRACK_AUDIO and run with `--ignored`. The take goes to the
+    /// system temp folder.
     #[test]
     #[ignore]
-    fn records_a_live_take() {
+    fn records_a_live_take_without_a_ui() {
         let dir = std::env::temp_dir().join(format!("wildtrack-live-{}", std::process::id()));
-        let mut live = Live::new(LiveConfig {
+        let config = LiveConfig {
             audio: crate::capture::CaptureConfig {
                 device: std::env::var("WILDTRACK_AUDIO").ok(),
                 ..Default::default()
@@ -1048,28 +1058,28 @@ mod tests {
             rec_dirs: vec![dir.join("a"), dir.join("b")],
             format: SampleFormat::Float32,
             ble: None,
-        });
-        let run = |live: &mut Live, ms: u64| {
-            let end = Instant::now() + Duration::from_millis(ms);
-            while Instant::now() < end {
-                live.snapshot();
-                std::thread::sleep(Duration::from_millis(40));
-            }
         };
-        run(&mut live, 1000);
-        live.command(Command::ToggleRecord);
-        assert!(live.snapshot().recording.is_some());
-        run(&mut live, 2000);
-        live.command(Command::ToggleRecord);
-        // The files are finished in the background.
-        run(&mut live, 500);
-        let events: Vec<String> = live.snapshot().events.iter().map(|e| e.text.clone()).collect();
+        let mut engine = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot()).unwrap();
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        sleep(1500);
+        engine.command(Command::ToggleRecord);
+        // As if the terminal hangs: nobody asks for the state for 2 s.
+        sleep(2000);
+        engine.command(Command::ToggleRecord);
+        sleep(500);
+        let events: Vec<String> = engine.snapshot().events.iter().map(|e| e.text.clone()).collect();
         for e in &events {
             println!("{e}");
         }
-        let stop = events.iter().find(|e| e.starts_with("STOP T001")).expect("no STOP event");
-        let frames: u64 = stop.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-        assert!((90_000..=100_000).contains(&frames), "{frames} frames for 2 s");
+        let stops: Vec<u64> = events
+            .iter()
+            .filter(|e| e.starts_with("STOP T001"))
+            .map(|e| e.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(stops.len(), 2, "one file per destination");
+        assert!(stops.iter().all(|f| (90_000..=100_000).contains(f) && *f == stops[0]), "{stops:?} frames for 2 s");
+        assert!(!events.iter().any(|e| e.contains("lost") || e.contains("holes")), "no audio lost");
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

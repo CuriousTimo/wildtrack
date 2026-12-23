@@ -56,9 +56,9 @@ impl SampleFormat {
 }
 
 const SYNC_EVERY: Duration = Duration::from_secs(1);
-/// Blocks queued for the writer before new ones are dropped. The UI writes
-/// one or two blocks per 40 ms tick, so this is 5 to 10 s.
-const QUEUE_BLOCKS: usize = 256;
+/// Blocks queued for the writer before new ones are dropped. The engine
+/// writes one or two blocks per 20 ms tick, so this is 5 to 10 s.
+const QUEUE_BLOCKS: usize = 512;
 /// A writer that accepts nothing for this long has failed (a hung card
 /// blocks in the kernel and never returns an error).
 const STUCK_AFTER: Duration = Duration::from_secs(2);

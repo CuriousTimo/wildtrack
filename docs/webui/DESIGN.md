@@ -127,14 +127,14 @@ Sending 25 timecodes a second would look jerky on wifi. Instead the recorder sen
 
 ## 6. Fit with the existing code
 
-### What has to change first
+### The engine thread (done)
 
-**Today the screen drives the recording.** `tui::run` calls `source.snapshot()`, `Live::tick` runs inside it, and that tick empties the 2 s capture ring and hands audio to the file writers. If drawing blocks for longer than the ring lasts, for example on a stalled SSH session **(unverified on hardware)**, samples are dropped. A web server must not be attached to that loop.
+The screen used to drive the recording: `tui::run` called `source.snapshot()`, `Live::tick` ran inside it, and a stalled SSH session could have cost audio. That is fixed in `src/engine.rs`:
 
-1. **An engine thread owns `Live` or `Demo`** and ticks every 40 ms, whether or not anyone is watching. This is also what `--headless` needs.
-2. **It publishes copies.** After each tick it replaces the latest state in a `tokio::sync::watch` channel (or `Arc` swap). Readers take the latest and skip the rest. Events go in separately, so the 200-entry log is not copied 25 times a second.
-3. **The TUI keeps its code.** A small `Remote` type implements `Source`: `snapshot()` returns the latest copy, `command()` sends to the engine through a bounded queue.
-4. **The web server runs on its own thread** with a single-threaded tokio runtime, as the BLE client already does.
+1. **An engine thread owns `Live`** and ticks every 20 ms, whether or not anyone is watching. This is also what `--headless` needs. (`--demo` still runs in the UI loop; it records nothing.)
+2. **It publishes copies.** After each tick it swaps in a new `Arc<Snapshot>` under a mutex that is held for the swap only. Readers take the latest and skip the rest. The whole snapshot is copied, events included; splitting the event log off is an optimisation for later.
+3. **The TUI kept its code.** `Engine` implements `Source`: `snapshot()` returns the latest copy and never waits, `command()` queues for the engine. State older than 1 s is marked `stalled`, and the TUI says so.
+4. **Still to do: the web server runs on its own thread** with a single-threaded tokio runtime, as the BLE client already does, and reads the same published state.
 
 ```
 audio callback -> ring -> engine thread -> writer threads -> disks
@@ -150,7 +150,7 @@ audio callback -> ring -> engine thread -> writer threads -> disks
 - The engine never waits for a front end. It overwrites the latest state and drains commands without blocking.
 - A slow browser gets fewer updates, never a growing queue; one that cannot take a message for 5 s is dropped. At most 8 connections.
 - The web thread runs at lower priority than the engine. If it fails, the engine logs an event and carries on.
-- **Stopping blocks the tick today:** `finish_take` waits for each writer to finish and sync. On a slow card that eats into the 2 s ring and would make every page report a lost link. The wait should move off the engine thread.
+- Stopping no longer waits for the disk: files are finished by their writer threads, and the ring holds 10 s.
 - Test: a 30-minute take with 8 browsers, one of them on a throttled link, must show zero drops and gaps on the Orange Pi.
 
 ### Commands

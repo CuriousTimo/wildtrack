@@ -102,6 +102,7 @@ impl Demo {
             }],
             events: VecDeque::new(),
             demo: true,
+            stalled: false,
         };
         snap.push_event(Level::Info, "Demo mode: all devices are simulated");
         snap.push_event(Level::Info, "DJI receiver attached (2ca3), Stereo mode applied");

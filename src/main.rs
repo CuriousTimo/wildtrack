@@ -4,6 +4,7 @@ mod capture;
 mod commands;
 mod demo;
 mod dji;
+mod engine;
 mod live;
 mod ltc;
 mod ltc_file;
@@ -168,7 +169,7 @@ fn main() -> ExitCode {
         None if cli.demo => tui::run(&mut demo::Demo::new()).map(|()| true).map_err(Into::into),
         None => {
             let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
-            let mut live = live::Live::new(live::LiveConfig {
+            let config = live::LiveConfig {
                 audio: CaptureConfig { device: cli.audio_device, buffer_frames: cli.buffer, ..Default::default() },
                 ltc_device: cli.ltc_device,
                 ltc_channel,
@@ -176,8 +177,12 @@ fn main() -> ExitCode {
                 format: cli.format,
                 ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some())
                     .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
-            });
-            tui::run(&mut live).map(|()| true).map_err(Into::into)
+            };
+            // The recorder runs on its own thread; the UI only watches it.
+            engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot())
+                .and_then(|mut engine| tui::run(&mut engine))
+                .map(|()| true)
+                .map_err(Into::into)
         }
     };
     match result {

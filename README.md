@@ -164,8 +164,9 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 ## Coding rules
 
 1. **Real-time safety:** inside the audio callbacks, never allocate memory, lock a mutex, touch the disk or log. Use lock-free SPSC ring buffers (`ringbuf`) to hand data to other threads.
-2. **Resilience:** reconnect over BLE automatically and freewheel meanwhile. Detect DJI receiver detach/attach and re-apply Stereo mode.
-3. **Service:** take CLI flags (`--audio-device`, `--rec-dir`, `--headless`, …) and ship a systemd unit that boots into standby in under 10 seconds.
+2. **The recorder never waits for a user interface.** An engine thread (`src/engine.rs`) owns the recorder, ticks it every 20 ms and publishes copies of its state; the terminal UI (and later the web UI) only reads the latest copy and queues commands. A hung SSH session cannot cost audio, and a screen showing state older than a second says so. Disk and storage calls run on their own threads for the same reason.
+3. **Resilience:** reconnect over BLE automatically and freewheel meanwhile. Detect DJI receiver detach/attach and re-apply Stereo mode.
+4. **Service:** take CLI flags (`--audio-device`, `--rec-dir`, `--headless`, …) and ship a systemd unit that boots into standby in under 10 seconds.
 
 ---
 
