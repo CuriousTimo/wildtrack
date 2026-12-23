@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::state::{ChannelMeter, Command, Fault, Level, Snapshot, Source, TcLock};
+use crate::state::{ChannelMeter, Command, DestState, Fault, Level, Snapshot, Source, TcLock};
 use crate::timecode::Timecode;
 
 const FRAME_TIME: Duration = Duration::from_millis(40);
@@ -37,7 +37,9 @@ fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source) -> io::R
 
         next_frame = (next_frame + FRAME_TIME).max(Instant::now());
         while event::poll(next_frame.saturating_duration_since(Instant::now()))? {
-            let Event::Key(key) = event::read()? else { continue };
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
             if key.kind != KeyEventKind::Press {
                 continue;
             }
@@ -61,15 +63,9 @@ fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source) -> io::R
 fn draw(f: &mut Frame, s: &Snapshot) {
     let area = f.area();
     if area.width < MIN_W || area.height < MIN_H {
-        let msg = format!(
-            "Terminal too small: {}x{}, need {MIN_W}x{MIN_H}",
-            area.width, area.height
-        );
+        let msg = format!("Terminal too small: {}x{}, need {MIN_W}x{MIN_H}", area.width, area.height);
         let y = area.y + area.height / 2;
-        f.render_widget(
-            Paragraph::new(msg).alignment(Alignment::Center),
-            Rect { y, height: 1, ..area },
-        );
+        f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), Rect { y, height: 1, ..area });
         return;
     }
 
@@ -82,8 +78,7 @@ fn draw(f: &mut Frame, s: &Snapshot) {
         Constraint::Length(1),
     ])
     .areas(area);
-    let [devices, events] =
-        Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(lower);
+    let [devices, events] = Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(lower);
 
     draw_header(f, header, s);
     draw_timecode(f, tc, s);
@@ -99,15 +94,11 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
             format!(" ● REC T{:03}  {} ", rec.take, hms(rec.started.elapsed().as_secs())),
             Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
         ),
-        None => Span::styled(
-            format!(" STBY  next T{:03} ", s.next_take),
-            Style::new().fg(Color::Black).bg(Color::Gray),
-        ),
+        None => {
+            Span::styled(format!(" STBY  next T{:03} ", s.next_take), Style::new().fg(Color::Black).bg(Color::Gray))
+        }
     };
-    let mut left = vec![
-        Span::styled(" WILDTRACK ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        state,
-    ];
+    let mut left = vec![Span::styled(" WILDTRACK ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)), state];
     if s.demo {
         left.push(Span::raw(" "));
         left.push(Span::styled(" DEMO ", Style::new().fg(Color::Black).bg(Color::Yellow)));
@@ -115,7 +106,7 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
     let left_width: usize = left.iter().map(|sp| sp.width()).sum();
     let storage = match s.storage_left_secs {
         Some(secs) => format!("{} left on {}", storage(secs), s.rec_dir),
-        None => format!("{} (not recording yet)", s.rec_dir),
+        None => format!("{} not writable", s.rec_dir),
     };
     let right = format!("{storage}   {} ", chrono::Local::now().format("%H:%M:%S"));
     f.render_widget(Paragraph::new(Line::from(left)), area);
@@ -126,8 +117,7 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
 }
 
 fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
-    let [big, sources] =
-        Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(area);
+    let [big, sources] = Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(area);
 
     let (title, color, tc) = match s.master() {
         Some(m) => (
@@ -137,26 +127,15 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
         ),
         None => (" TC · no source ".to_string(), Color::Red, None),
     };
-    let lines: Vec<Line> = big_digits(tc)
-        .into_iter()
-        .map(|row| Line::styled(row, Style::new().fg(color)))
-        .collect();
-    f.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .block(Block::bordered().title(title)),
-        big,
-    );
+    let lines: Vec<Line> = big_digits(tc).into_iter().map(|row| Line::styled(row, Style::new().fg(color))).collect();
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center).block(Block::bordered().title(title)), big);
 
     let rows = [&s.ltc, &s.ble].map(|src| {
         Row::new(vec![
             Span::raw(src.name),
             Span::raw(src.timecode.map_or("--:--:--:--".into(), |t| t.to_string())),
             Span::raw(src.rate.label()),
-            Span::styled(
-                src.lock.label(),
-                Style::new().fg(lock_color(src.lock)).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(src.lock.label(), Style::new().fg(lock_color(src.lock)).add_modifier(Modifier::BOLD)),
             Span::styled(src.device, dim()),
         ])
     });
@@ -229,9 +208,7 @@ fn scale_line(bar_w: usize) -> Line<'static> {
         let label = db.to_string();
         let pos = db_to_cells(db as f32, bar_w).min(bar_w);
         let start = pos.saturating_sub(label.len() / 2).min(cells.len() - label.len());
-        let free = cells[start.saturating_sub(1)..start + label.len()]
-            .iter()
-            .all(|c| *c == ' ');
+        let free = cells[start.saturating_sub(1)..start + label.len()].iter().all(|c| *c == ' ');
         if free {
             cells.splice(start..start + label.len(), label.chars());
         }
@@ -278,6 +255,27 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
         (false, _) => " disconnected".to_string(),
     };
     lines.push(Line::from(vec![Span::raw("UltraSync  "), dot(ble.connected), Span::raw(ble_text)]));
+    for dest in &s.destinations {
+        let (mark, color) = match dest.state {
+            DestState::Ready => ("●", Color::Green),
+            DestState::Recording => ("●", Color::Red),
+            DestState::Failed => ("✕", Color::Red),
+            DestState::Unavailable => ("○", Color::DarkGray),
+        };
+        let detail = match (dest.state, dest.free_secs) {
+            (DestState::Failed, _) => "FAILED".to_string(),
+            (DestState::Unavailable, _) => "not writable".to_string(),
+            (DestState::Recording, Some(secs)) => format!("REC {}", storage(secs)),
+            (_, Some(secs)) => storage(secs),
+            (_, None) => String::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::raw("Rec        "),
+            Span::styled(mark, Style::new().fg(color)),
+            Span::styled(format!(" {detail:<12}"), Style::new().fg(color)),
+            Span::raw(tail(&dest.path, 18)),
+        ]));
+    }
 
     f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Devices ")), area);
 }
@@ -309,14 +307,8 @@ fn draw_events(f: &mut Frame, area: Rect, s: &Snapshot) {
 
 fn draw_footer(f: &mut Frame, area: Rect, s: &Snapshot) {
     let key = |k: &'static str| Span::styled(k, Style::new().fg(Color::Black).bg(Color::Gray));
-    let mut spans = vec![
-        key(" q "),
-        Span::raw(" quit  "),
-        key(" r "),
-        Span::raw(" rec/stop  "),
-        key(" m "),
-        Span::raw(" mark"),
-    ];
+    let mut spans =
+        vec![key(" q "), Span::raw(" quit  "), key(" r "), Span::raw(" rec/stop  "), key(" m "), Span::raw(" mark")];
     if s.demo {
         spans.extend([
             Span::styled("   simulate: ", dim()),
@@ -430,6 +422,12 @@ fn hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// The last `max` characters of a path, with "…" when cut.
+fn tail(path: &str, max: usize) -> String {
+    let n = path.chars().count();
+    if n <= max { path.to_string() } else { format!("…{}", path.chars().skip(n - max + 1).collect::<String>()) }
+}
+
 fn storage(secs: u64) -> String {
     format!("{}h{:02}m", secs / 3600, secs / 60 % 60)
 }
@@ -504,7 +502,7 @@ mod tests {
             },
             ltc_device: None,
             ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
-            rec_dir: std::env::temp_dir(),
+            rec_dirs: vec![std::env::temp_dir()],
         });
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

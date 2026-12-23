@@ -42,12 +42,7 @@ impl Timecode {
         let fps = fps as u64;
         let total = total % (24 * 3600 * fps);
         let secs = total / fps;
-        Self {
-            h: (secs / 3600) as u8,
-            m: (secs / 60 % 60) as u8,
-            s: (secs % 60) as u8,
-            f: (total % fps) as u8,
-        }
+        Self { h: (secs / 3600) as u8, m: (secs / 60 % 60) as u8, s: (secs % 60) as u8, f: (total % fps) as u8 }
     }
 
     /// Frames since midnight.

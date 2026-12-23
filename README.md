@@ -39,6 +39,8 @@ wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 12
 
 This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. BLE (D8) is not in yet.
 
+**Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time.
+
 ## Hardware test commands
 
 ```sh

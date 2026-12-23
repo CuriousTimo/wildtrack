@@ -40,7 +40,9 @@ pub fn scan(seconds: u64) -> Res<()> {
 
         let mut rows = Vec::new();
         for p in adapter.peripherals().await? {
-            let Some(props) = p.properties().await? else { continue };
+            let Some(props) = p.properties().await? else {
+                continue;
+            };
             rows.push((props.rssi.unwrap_or(i16::MIN), p.id().to_string(), props));
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -104,10 +106,7 @@ pub fn dump(target: &str, seconds: u64) -> Res<()> {
 
         let mut notify = peripheral.notifications().await?;
         println!("\nSubscriptions:");
-        for c in chars
-            .iter()
-            .filter(|c| c.properties.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE))
-        {
+        for c in chars.iter().filter(|c| c.properties.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)) {
             match peripheral.subscribe(c).await {
                 Ok(()) => println!("  {}  subscribed", c.uuid),
                 Err(e) => println!("  {}  subscribe failed: {e}", c.uuid),
@@ -149,11 +148,7 @@ async fn find(adapter: &Adapter, target: &str) -> Res<Peripheral> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         for p in adapter.peripherals().await? {
-            let name = p
-                .properties()
-                .await?
-                .and_then(|pr| pr.local_name.or(pr.advertisement_name))
-                .unwrap_or_default();
+            let name = p.properties().await?.and_then(|pr| pr.local_name.or(pr.advertisement_name)).unwrap_or_default();
             if p.id().to_string().to_lowercase().contains(&needle) || name.to_lowercase().contains(&needle) {
                 adapter.stop_scan().await.ok();
                 return Ok(p);

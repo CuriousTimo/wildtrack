@@ -217,11 +217,7 @@ mod tests {
     }
 
     fn cfg(frames: usize) -> SynthConfig {
-        SynthConfig {
-            start_index: (10 * 3600 + 7 * 60 + 12) * 25,
-            frame_count: frames,
-            ..Default::default()
-        }
+        SynthConfig { start_index: (10 * 3600 + 7 * 60 + 12) * 25, frame_count: frames, ..Default::default() }
     }
 
     #[test]

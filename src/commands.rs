@@ -142,11 +142,8 @@ pub fn capture(args: CaptureArgs) -> Result<bool, Box<dyn Error>> {
     }
 
     let s = &cap.stats;
-    let (dropped, gaps, errors) = (
-        s.dropped.load(Ordering::Relaxed),
-        s.gaps.load(Ordering::Relaxed),
-        s.errors.load(Ordering::Relaxed),
-    );
+    let (dropped, gaps, errors) =
+        (s.dropped.load(Ordering::Relaxed), s.gaps.load(Ordering::Relaxed), s.errors.load(Ordering::Relaxed));
     let clean = dropped == 0 && gaps == 0 && errors == 0;
     println!(
         "\n{}: {} frames captured, {} read, {dropped} dropped, {gaps} gaps, {errors} errors",
@@ -171,8 +168,12 @@ pub fn dji(watch: bool) -> Result<bool, Box<dyn Error>> {
             match e {
                 DjiEvent::Attached(id) => println!("ATTACHED {id}"),
                 DjiEvent::Detached(id) => println!("DETACHED {id}"),
-                DjiEvent::StereoApplied(id) => println!("STEREO   {id}: switched from mono to stereo"),
-                DjiEvent::StereoFailed { id, error } => println!("FAILED   {id}: stereo not applied: {error}"),
+                DjiEvent::StereoApplied(id) => {
+                    println!("STEREO   {id}: switched from mono to stereo")
+                }
+                DjiEvent::StereoFailed { id, error } => {
+                    println!("FAILED   {id}: stereo not applied: {error}")
+                }
                 DjiEvent::PermissionDenied => print_udev_help(),
             }
         }
@@ -186,8 +187,8 @@ pub fn dji(watch: bool) -> Result<bool, Box<dyn Error>> {
 
         if !watch {
             // One-shot: done once every receiver streams and is in stereo.
-            let settled = !ready.is_empty()
-                && ready.iter().all(|(_, s)| s.settings.get("stereo").is_some_and(|v| v == "stereo"));
+            let settled =
+                !ready.is_empty() && ready.iter().all(|(_, s)| s.settings.get("stereo").is_some_and(|v| v == "stereo"));
             if settled {
                 return Ok(true);
             }
@@ -208,10 +209,7 @@ fn status_text(id: &str, s: &dji_device::DeviceStatus) -> String {
     let ui = dji::to_ui(s);
     let gain = ui.gain_db.map_or("?".into(), |g| format!("{g:+} dB"));
     let proto = s.protocol_version.map_or("?".into(), |v| format!("v{v}"));
-    let mut out = format!(
-        "RX {id}  {}  gain {gain}  protocol {proto}\n",
-        if ui.stereo { "Stereo" } else { "MONO" }
-    );
+    let mut out = format!("RX {id}  {}  gain {gain}  protocol {proto}\n", if ui.stereo { "Stereo" } else { "MONO" });
     for (i, (tx, raw)) in ui.tx.iter().zip(&s.tx).enumerate() {
         match raw {
             Some(t) => {

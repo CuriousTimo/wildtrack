@@ -18,7 +18,7 @@ use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
 use crate::recorder::{self, Recorder, TakeInfo};
 use crate::state::{
-    BleLink, ChannelMeter, Command, DjiStatus, Level, MicInStatus, Recording, Snapshot, Source,
+    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, Level, MicInStatus, Recording, Snapshot, Source,
     TcLock, TcSource, TxStatus,
 };
 use crate::timecode::{FrameRate, Timecode};
@@ -42,8 +42,17 @@ pub struct LiveConfig {
     pub ltc_device: Option<String>,
     /// One-based LTC channel; `None` disables LTC.
     pub ltc_channel: Option<u8>,
-    /// Where takes are written (`<rec_dir>/<date>/T001_….wav`).
-    pub rec_dir: PathBuf,
+    /// Where takes are written (`<dir>/<date>/T001_….wav`). Every take
+    /// goes to all of them at once; one failing does not stop the others.
+    pub rec_dirs: Vec<PathBuf>,
+}
+
+/// A take being written to one or more destinations.
+struct Take {
+    /// Writers still running, with their index into `rec_dirs`.
+    writers: Vec<(usize, Recorder)>,
+    /// Destinations that failed during this take.
+    failed: Vec<usize>,
 }
 
 pub struct Live {
@@ -55,18 +64,17 @@ pub struct Live {
     ltc: Option<LtcState>,
     dji_rx: mpsc::Receiver<DjiUpdate>,
     last_tick: Instant,
-    rec_dir: PathBuf,
-    recorder: Option<Recorder>,
+    rec_dirs: Vec<PathBuf>,
+    take: Option<Take>,
+    /// Remaining recording time per destination; `None` when not writable.
+    dest_free: Vec<Option<u64>>,
     next_storage_poll: Instant,
 }
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
         let ltc_slot = cfg.ltc_device.as_ref().map(|dev| {
-            Slot::new(
-                "LTC input",
-                CaptureConfig { device: Some(dev.clone()), channels: None, ..cfg.audio.clone() },
-            )
+            Slot::new("LTC input", CaptureConfig { device: Some(dev.clone()), channels: None, ..cfg.audio.clone() })
         });
         let ltc = cfg.ltc_channel.map(|channel| LtcState::new(channel, cfg.ltc_device.is_none()));
 
@@ -90,8 +98,14 @@ impl Live {
             snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
         }
         snap.push_event(Level::Info, "BLE timecode is not implemented yet (D8)");
-        snap.rec_dir = cfg.rec_dir.display().to_string();
-        snap.next_take = recorder::next_take(&cfg.rec_dir, Local::now());
+        snap.rec_dir = match cfg.rec_dirs.as_slice() {
+            [one] => one.display().to_string(),
+            dirs => format!("{} destinations", dirs.len()),
+        };
+        snap.next_take = recorder::next_take_all(&cfg.rec_dirs, Local::now());
+        if cfg.rec_dirs.is_empty() {
+            snap.push_event(Level::Error, "No recording destination (use --rec-dir)");
+        }
 
         Self {
             snap,
@@ -102,8 +116,9 @@ impl Live {
             ltc,
             dji_rx,
             last_tick: Instant::now(),
-            rec_dir: cfg.rec_dir,
-            recorder: None,
+            dest_free: vec![None; cfg.rec_dirs.len()],
+            rec_dirs: cfg.rec_dirs,
+            take: None,
             next_storage_poll: Instant::now(),
         }
     }
@@ -112,7 +127,7 @@ impl Live {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
-        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, recorder, .. } = self;
+        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, take, rec_dirs, .. } = self;
 
         // (Re)open streams; reset what depends on their format.
         if let Some((rate, ch)) = audio.service(now, snap) {
@@ -130,18 +145,18 @@ impl Live {
 
         // The take ends if its input went away (it may come back in another format).
         if audio.cap.is_none()
-            && let Some(rec) = recorder.take()
+            && let Some(t) = take.take()
         {
             snap.recording = None;
             snap.push_event(Level::Error, "Recording stopped: audio input lost");
-            finish_take(rec, snap);
-            snap.next_take = recorder::next_take(&self.rec_dir, Local::now());
+            finish_take(t, rec_dirs, snap);
+            snap.next_take = recorder::next_take_all(rec_dirs, Local::now());
         }
 
         // Drain audio into the take, meters (and LTC when it rides on the main input).
         audio.drain(|part, ch| {
-            if let Some(rec) = recorder.as_mut() {
-                rec.write(part);
+            if let Some(t) = take.as_mut() {
+                t.writers.iter_mut().for_each(|(_, w)| w.write(part));
             }
             for (i, &s) in part.iter().enumerate() {
                 meters[i % ch].add(s);
@@ -158,6 +173,32 @@ impl Live {
                     l.feed(part, snap);
                 }
             });
+        }
+
+        // A destination that fails (card pulled, disk full) drops out; the
+        // take goes on as long as one is left.
+        if let Some(t) = take.as_mut() {
+            let before = t.writers.len();
+            t.writers.retain_mut(|(d, w)| match w.failure() {
+                None => true,
+                Some(e) => {
+                    t.failed.push(*d);
+                    snap.push_event(Level::Error, format!("Destination {} failed: {e}", rec_dirs[*d].display()));
+                    false
+                }
+            });
+            if t.writers.is_empty() {
+                *take = None;
+                snap.recording = None;
+                snap.push_event(Level::Error, "Recording stopped: every destination failed");
+                snap.next_take = recorder::next_take_all(rec_dirs, Local::now());
+            } else if t.writers.len() < before {
+                let n = t.writers.len();
+                snap.push_event(
+                    Level::Warn,
+                    format!("Take continues on {n} destination{}", if n == 1 { "" } else { "s" }),
+                );
+            }
         }
 
         // DJI updates from the poller thread; keep the latest status.
@@ -211,8 +252,33 @@ impl Live {
             self.next_storage_poll = now + STORAGE_POLL;
             let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
             let bytes_per_sec = u64::from(rate) * u64::from(ch) * BYTES_PER_SAMPLE;
-            snap.storage_left_secs = fs4::available_space(&self.rec_dir).ok().map(|b| b / bytes_per_sec);
+            self.dest_free = rec_dirs.iter().map(|d| fs4::available_space(d).ok().map(|b| b / bytes_per_sec)).collect();
         }
+        let failed = |i: &usize| take.as_ref().is_some_and(|t| t.failed.contains(i));
+        snap.destinations = rec_dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| DestStatus {
+                path: dir.display().to_string(),
+                free_secs: self.dest_free[i],
+                state: if take.as_ref().is_some_and(|t| t.writers.iter().any(|(d, _)| *d == i)) {
+                    DestState::Recording
+                } else if failed(&i) {
+                    DestState::Failed
+                } else if self.dest_free[i].is_none() {
+                    DestState::Unavailable
+                } else {
+                    DestState::Ready
+                },
+            })
+            .collect();
+        // The header shows the tightest destination still in use.
+        snap.storage_left_secs = snap
+            .destinations
+            .iter()
+            .filter(|d| matches!(d.state, DestState::Ready | DestState::Recording))
+            .filter_map(|d| d.free_secs)
+            .min();
 
         let (mic_slot, mic_open) = match ltc_slot.as_ref() {
             Some(s) => (s, s.cap.is_some()),
@@ -234,7 +300,7 @@ impl Live {
         };
         let (sample_rate, channels) = (cap.sample_rate, cap.channels);
         let started = Local::now();
-        let take = recorder::next_take(&self.rec_dir, started);
+        let take = recorder::next_take_all(&self.rec_dirs, started);
 
         // Stamp: LTC (locked or freewheeling), else the system clock.
         let stamp = self.ltc.as_mut().and_then(|l| l.frames_now(Instant::now()));
@@ -246,7 +312,11 @@ impl Live {
             ),
             None => {
                 self.snap.push_event(Level::Warn, "REC without timecode: stamped from the system clock");
-                (recorder::time_reference_from_clock(started, sample_rate), None, started.format("%H:%M:%S").to_string())
+                (
+                    recorder::time_reference_from_clock(started, sample_rate),
+                    None,
+                    started.format("%H:%M:%S").to_string(),
+                )
             }
         };
         let dji = &self.snap.dji;
@@ -258,32 +328,52 @@ impl Live {
             .collect();
 
         let info = TakeInfo { take, sample_rate, channels, time_reference, rate, track_names, started };
-        match Recorder::start(&self.rec_dir, info) {
-            Ok(rec) => {
-                self.snap.push_event(
-                    Level::Info,
-                    format!("REC T{take:03} at {tc_text}, time_reference {time_reference} → {}", rec.path.display()),
-                );
-                self.snap.recording = Some(Recording { take, started: Instant::now() });
-                self.recorder = Some(rec);
+        let mut writers = Vec::new();
+        let mut failed = Vec::new();
+        for (d, dir) in self.rec_dirs.iter().enumerate() {
+            match Recorder::start(dir, info.clone()) {
+                Ok(rec) => {
+                    self.snap.push_event(Level::Info, format!("  → {}", rec.path.display()));
+                    writers.push((d, rec));
+                }
+                Err(e) => {
+                    self.snap.push_event(Level::Error, format!("REC on {} failed: {e}", dir.display()));
+                    failed.push(d);
+                }
             }
-            Err(e) => self.snap.push_event(Level::Error, format!("REC failed: {e}")),
         }
+        if writers.is_empty() {
+            self.snap.push_event(Level::Error, "REC failed: no destination could be opened");
+            return;
+        }
+        let (n, total) = (writers.len(), self.rec_dirs.len());
+        self.snap.push_event(
+            Level::Info,
+            format!("REC T{take:03} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations"),
+        );
+        self.snap.recording = Some(Recording { take, started: Instant::now() });
+        self.take = Some(Take { writers, failed });
     }
 }
 
-/// Closes a take and reports how it went.
-fn finish_take(rec: Recorder, snap: &mut Snapshot) {
-    let dropped = rec.dropped;
-    match rec.stop() {
-        Ok(sum) => {
-            let file = sum.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            snap.push_event(Level::Info, format!("STOP {file}: {} frames", sum.frames));
+/// Closes a take on every destination still writing and reports each.
+fn finish_take(take: Take, rec_dirs: &[PathBuf], snap: &mut Snapshot) {
+    for (d, rec) in take.writers {
+        let dir = rec_dirs[d].display().to_string();
+        let dropped = rec.dropped;
+        match rec.stop() {
+            Ok(sum) => {
+                let file = sum.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                snap.push_event(Level::Info, format!("STOP {file}: {} frames on {dir}", sum.frames));
+            }
+            Err(e) => snap.push_event(Level::Error, format!("STOP on {dir} failed: {e}")),
         }
-        Err(e) => snap.push_event(Level::Error, format!("STOP failed: {e}")),
+        if dropped > 0 {
+            snap.push_event(Level::Error, format!("Take on {dir} lost {dropped} samples (disk too slow)"));
+        }
     }
-    if dropped > 0 {
-        snap.push_event(Level::Error, format!("Take lost {dropped} samples (disk too slow)"));
+    for d in take.failed {
+        snap.push_event(Level::Warn, format!("Take incomplete on {} (destination failed)", rec_dirs[d].display()));
     }
 }
 
@@ -295,11 +385,11 @@ impl Source for Live {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::ToggleRecord => match self.recorder.take() {
-                Some(rec) => {
+            Command::ToggleRecord => match self.take.take() {
+                Some(t) => {
                     self.snap.recording = None;
-                    finish_take(rec, &mut self.snap);
-                    self.snap.next_take = recorder::next_take(&self.rec_dir, Local::now());
+                    finish_take(t, &self.rec_dirs, &mut self.snap);
+                    self.snap.next_take = recorder::next_take_all(&self.rec_dirs, Local::now());
                 }
                 None => self.start_take(),
             },
@@ -331,7 +421,7 @@ fn empty_snapshot() -> Snapshot {
         recording: None,
         next_take: 1,
         storage_left_secs: None,
-        rec_dir: "/recordings".into(),
+        rec_dir: String::new(),
         channels: Vec::new(),
         ltc: tc("LTC", "Deity TC-1"),
         ble: tc("BLE", "UltraSync BLUE"),
@@ -339,6 +429,7 @@ fn empty_snapshot() -> Snapshot {
         dji: disconnected_dji(),
         mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
         ble_link: BleLink { connected: false, rssi_dbm: None },
+        destinations: Vec::new(),
         events: Default::default(),
         demo: false,
     }
@@ -456,7 +547,9 @@ impl LtcState {
     }
 
     fn feed(&mut self, part: &[f32], snap: &mut Snapshot) {
-        let Some(input) = self.input.as_mut() else { return };
+        let Some(input) = self.input.as_mut() else {
+            return;
+        };
         let events = match input.push(part) {
             Ok(e) => e,
             Err(e) => {
@@ -554,7 +647,7 @@ mod tests {
             },
             ltc_device: None,
             ltc_channel: None,
-            rec_dir: dir.clone(),
+            rec_dirs: vec![dir.join("a"), dir.join("b")],
         });
         let run = |live: &mut Live, ms: u64| {
             let end = Instant::now() + Duration::from_millis(ms);

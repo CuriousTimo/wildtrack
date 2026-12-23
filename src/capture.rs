@@ -12,8 +12,7 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, I24, Sample, SampleFormat, SizedSample, StreamConfig, StreamInstant,
-    SupportedBufferSize,
+    BufferSize, FromSample, I24, Sample, SampleFormat, SizedSample, StreamConfig, StreamInstant, SupportedBufferSize,
 };
 
 #[derive(Clone, Debug)]
@@ -78,9 +77,10 @@ pub fn list_inputs() -> Result<Vec<InputInfo>, Box<dyn Error>> {
     let mut out = Vec::new();
     for device in host.input_devices()? {
         let name = device.to_string();
-        let default_config = device.default_input_config().ok().map(|c| {
-            format!("{} ch, {} Hz, {:?}", c.channels(), c.sample_rate(), c.sample_format())
-        });
+        let default_config = device
+            .default_input_config()
+            .ok()
+            .map(|c| format!("{} ch, {} Hz, {:?}", c.channels(), c.sample_rate(), c.sample_format()));
         let configs = device
             .supported_input_configs()
             .map(|cs| {

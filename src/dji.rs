@@ -100,7 +100,9 @@ impl<B: Bus> DjiControl<B> {
                 events.push(DjiEvent::Attached(id.clone()));
                 None
             });
-            let Some(status) = self.bus.status(&id) else { continue };
+            let Some(status) = self.bus.status(&id) else {
+                continue;
+            };
 
             let mono = status.connected && status.settings.get("stereo").is_some_and(|v| v == "mono");
             let due = last_try.is_none_or(|t| now.duration_since(t) >= STEREO_RETRY);

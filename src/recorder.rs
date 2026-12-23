@@ -59,15 +59,21 @@ pub struct Recorder {
 
 /// `<rec_dir>/<YYYY-MM-DD>/T<take>_<YYYYMMDD>_<HHMMSS>.wav`
 pub fn take_path(rec_dir: &Path, take: u32, at: DateTime<Local>) -> PathBuf {
-    rec_dir
-        .join(at.format("%Y-%m-%d").to_string())
-        .join(format!("T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+    rec_dir.join(at.format("%Y-%m-%d").to_string()).join(format!("T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+}
+
+/// The next take number over several destinations, so a take has the same
+/// number (and file name) everywhere.
+pub fn next_take_all(rec_dirs: &[PathBuf], today: DateTime<Local>) -> u32 {
+    rec_dirs.iter().map(|d| next_take(d, today)).max().unwrap_or(1)
 }
 
 /// The next take number for today's folder (1 when empty).
 pub fn next_take(rec_dir: &Path, today: DateTime<Local>) -> u32 {
     let dir = rec_dir.join(today.format("%Y-%m-%d").to_string());
-    let Ok(entries) = fs::read_dir(dir) else { return 1 };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 1;
+    };
     entries
         .filter_map(|e| {
             let name = e.ok()?.file_name().into_string().ok()?;
@@ -119,6 +125,21 @@ impl Recorder {
                 self.dropped += samples.len() as u64;
             }
         }
+    }
+
+    /// The writer's error if its thread has stopped on its own (disk full,
+    /// card pulled, …). After that, further writes are ignored.
+    pub fn failure(&mut self) -> Option<io::Error> {
+        if !self.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            return None;
+        }
+        self.tx = None;
+        let h = self.handle.take()?;
+        Some(match h.join() {
+            Ok(Ok(_)) => io::Error::other("writer stopped unexpectedly"),
+            Ok(Err(e)) => e,
+            Err(_) => io::Error::other("writer thread panicked"),
+        })
     }
 
     /// Finishes the take and waits for the writer.
@@ -342,6 +363,28 @@ mod tests {
         assert_eq!(buf[0], 0);
         assert_eq!(buf[1], 0);
         assert!(buf[2] > 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn take_numbers_agree_across_destinations() {
+        let a = temp_dir("multi-a");
+        let b = temp_dir("multi-b");
+        let at = info(1).started;
+        fs::create_dir_all(b.join("2026-12-23")).unwrap();
+        fs::write(b.join("2026-12-23/T009_20261223_090000.wav"), b"").unwrap();
+        assert_eq!(next_take_all(&[a.clone(), b.clone()], at), 10);
+        assert_eq!(next_take_all(&[], at), 1);
+        fs::remove_dir_all(&b).ok();
+    }
+
+    #[test]
+    fn healthy_writer_reports_no_failure() {
+        let dir = temp_dir("healthy");
+        let mut rec = Recorder::start(&dir, info(2)).unwrap();
+        rec.write(&[0.0; 960]);
+        assert!(rec.failure().is_none());
+        rec.stop().unwrap();
         fs::remove_dir_all(&dir).ok();
     }
 

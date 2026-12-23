@@ -28,6 +28,8 @@ pub struct Snapshot {
     pub dji: DjiStatus,
     pub mic_in: MicInStatus,
     pub ble_link: BleLink,
+    /// Recording destinations (one per `--rec-dir`).
+    pub destinations: Vec<DestStatus>,
     pub events: VecDeque<Event>,
     pub demo: bool,
 }
@@ -99,6 +101,25 @@ pub struct MicInStatus {
     pub open: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestState {
+    /// Writable, not recording.
+    Ready,
+    Recording,
+    /// Failed during this take; the take continues on the others.
+    Failed,
+    /// Not writable (missing, full or unmounted).
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
+pub struct DestStatus {
+    pub path: String,
+    /// Remaining recording time at the current format.
+    pub free_secs: Option<u64>,
+    pub state: DestState,
+}
+
 #[derive(Clone, Debug)]
 pub struct BleLink {
     pub connected: bool,
@@ -124,11 +145,7 @@ impl Snapshot {
     /// (LTC before BLE), then a freewheeling one.
     pub fn master(&self) -> Option<&TcSource> {
         let sources = [&self.ltc, &self.ble];
-        let with = |lock| {
-            sources
-                .into_iter()
-                .find(|s| s.lock == lock && s.timecode.is_some())
-        };
+        let with = |lock| sources.into_iter().find(|s| s.lock == lock && s.timecode.is_some());
         with(TcLock::Locked).or_else(|| with(TcLock::Freewheel))
     }
 
@@ -136,11 +153,7 @@ impl Snapshot {
         if self.events.len() == MAX_EVENTS {
             self.events.pop_front();
         }
-        self.events.push_back(Event {
-            at: chrono::Local::now().time(),
-            level,
-            text: text.into(),
-        });
+        self.events.push_back(Event { at: chrono::Local::now().time(), level, text: text.into() });
     }
 }
 
@@ -170,13 +183,7 @@ mod tests {
     use super::*;
 
     fn src(name: &'static str, lock: TcLock, tc: bool) -> TcSource {
-        TcSource {
-            name,
-            device: "",
-            lock,
-            timecode: tc.then(|| Timecode::from_frames(0, 25)),
-            rate: FrameRate::FPS_25,
-        }
+        TcSource { name, device: "", lock, timecode: tc.then(|| Timecode::from_frames(0, 25)), rate: FrameRate::FPS_25 }
     }
 
     fn snap(ltc: TcSource, ble: TcSource) -> Snapshot {
@@ -200,6 +207,7 @@ mod tests {
             },
             mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
             ble_link: BleLink { connected: false, rssi_dbm: None },
+            destinations: Vec::new(),
             events: VecDeque::new(),
             demo: true,
         }

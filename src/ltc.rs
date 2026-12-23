@@ -328,10 +328,7 @@ mod tests {
 
     #[test]
     fn reports_jump() {
-        let cfg = SynthConfig {
-            relocates: vec![(60, 20 * 3600 * 25)],
-            ..synth(25.0, 25, false, 120)
-        };
+        let cfg = SynthConfig { relocates: vec![(60, 20 * 3600 * 25)], ..synth(25.0, 25, false, 120) };
         let (_, events) = decode(&to_f32(&generate(cfg).pcm), 480);
         let jump = events.iter().find_map(|e| match e {
             LtcEvent::Jump(f) => Some(*f),

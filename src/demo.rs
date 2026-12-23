@@ -9,7 +9,7 @@ use std::time::Instant;
 use chrono::Timelike;
 
 use crate::state::{
-    BleLink, ChannelMeter, Command, DjiStatus, Fault, Level, MicInStatus, Recording, Snapshot,
+    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, Fault, Level, MicInStatus, Recording, Snapshot,
     Source, TcLock, TcSource, TxStatus,
 };
 use crate::timecode::{FrameRate, Timecode};
@@ -62,20 +62,8 @@ impl Demo {
                     clipped: false,
                 })
                 .collect(),
-            ltc: TcSource {
-                name: "LTC",
-                device: "Deity TC-1",
-                lock: TcLock::Locked,
-                timecode: None,
-                rate,
-            },
-            ble: TcSource {
-                name: "BLE",
-                device: "UltraSync BLUE",
-                lock: TcLock::Locked,
-                timecode: None,
-                rate,
-            },
+            ltc: TcSource { name: "LTC", device: "Deity TC-1", lock: TcLock::Locked, timecode: None, rate },
+            ble: TcSource { name: "BLE", device: "UltraSync BLUE", lock: TcLock::Locked, timecode: None, rate },
             ltc_ble_offset_ms: None,
             dji: DjiStatus {
                 connected: true,
@@ -88,16 +76,18 @@ impl Demo {
             },
             mic_in: MicInStatus { device: "RK809 mic in".into(), sample_rate: SAMPLE_RATE, open: true },
             ble_link: BleLink { connected: true, rssi_dbm: Some(-61) },
+            destinations: vec![DestStatus {
+                path: "/recordings".into(),
+                free_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
+                state: DestState::Ready,
+            }],
             events: VecDeque::new(),
             demo: true,
         };
         snap.push_event(Level::Info, "Demo mode: all devices are simulated");
         snap.push_event(Level::Info, "DJI receiver attached (2ca3), Stereo mode applied");
         snap.push_event(Level::Info, "Mic in opened: 48 kHz, LTC locked at 25 fps");
-        snap.push_event(
-            Level::Info,
-            "UltraSync BLUE connected: config read, timecode notifications subscribed",
-        );
+        snap.push_event(Level::Info, "UltraSync BLUE connected: config read, timecode notifications subscribed");
 
         let now = Instant::now();
         let mut demo = Self {
@@ -144,12 +134,10 @@ impl Demo {
     fn update_timecode(&mut self, now: Instant) {
         let fps = self.snap.ltc.rate.nominal();
         let wall = chrono::Local::now().time();
-        let secs = wall.num_seconds_from_midnight() as f64
-            + (wall.nanosecond().min(999_999_999) as f64 / 1e9);
+        let secs = wall.num_seconds_from_midnight() as f64 + (wall.nanosecond().min(999_999_999) as f64 / 1e9);
         let frames_at = |offset_ms: f64| ((secs + offset_ms / 1000.0) * fps as f64) as u64;
 
-        self.snap.ltc.timecode =
-            (!self.ltc_down).then(|| Timecode::from_frames(frames_at(0.0), fps));
+        self.snap.ltc.timecode = (!self.ltc_down).then(|| Timecode::from_frames(frames_at(0.0), fps));
 
         // BLE sits a few ms behind LTC with jitter; while freewheeling it drifts.
         let ble_offset_ms = match self.ble_down_since {
@@ -158,19 +146,12 @@ impl Demo {
         };
         self.snap.ble.timecode = Some(Timecode::from_frames(frames_at(ble_offset_ms), fps));
         self.snap.ltc_ble_offset_ms = (!self.ltc_down).then_some(-ble_offset_ms as f32);
-        self.snap.ble_link.rssi_dbm = self
-            .ble_down_since
-            .is_none()
-            .then(|| -58 - (self.rng.next_f32() * 6.0) as i16);
+        self.snap.ble_link.rssi_dbm = self.ble_down_since.is_none().then(|| -58 - (self.rng.next_f32() * 6.0) as i16);
     }
 
     fn update_meters(&mut self, dt: f32) {
         for i in 0..2 {
-            let level = if self.dji_down {
-                None
-            } else {
-                Some(self.voice_level(i, dt))
-            };
+            let level = if self.dji_down { None } else { Some(self.voice_level(i, dt)) };
             let clip = self.voices[i].clip_left > 0.0;
             let (rms, peak) = match level {
                 Some((rms, peak)) => (rms, peak),
@@ -222,6 +203,10 @@ impl Demo {
         }
         let free = FREE_BYTES_AT_START.saturating_sub(self.bytes_written);
         self.snap.storage_left_secs = Some(free / BYTES_PER_SEC);
+        for d in &mut self.snap.destinations {
+            d.free_secs = self.snap.storage_left_secs;
+            d.state = if self.snap.recording.is_some() { DestState::Recording } else { DestState::Ready };
+        }
     }
 
     fn toggle_record(&mut self) {
@@ -232,8 +217,7 @@ impl Demo {
                 let msg = match master {
                     Some((tc, rate, name)) => {
                         // bext time_reference: samples since midnight.
-                        let samples =
-                            tc.to_frames(rate.nominal()) * SAMPLE_RATE as u64 / rate.nominal() as u64;
+                        let samples = tc.to_frames(rate.nominal()) * SAMPLE_RATE as u64 / rate.nominal() as u64;
                         format!("REC T{take:03} at {tc} ({name}), bext time_reference {samples}")
                     }
                     None => format!("REC T{take:03} without timecode"),
@@ -243,13 +227,8 @@ impl Demo {
             }
             Some(rec) => {
                 let secs = rec.started.elapsed().as_secs();
-                let msg = format!(
-                    "STOP T{:03} after {:02}:{:02}:{:02}",
-                    rec.take,
-                    secs / 3600,
-                    secs / 60 % 60,
-                    secs % 60
-                );
+                let msg =
+                    format!("STOP T{:03} after {:02}:{:02}:{:02}", rec.take, secs / 3600, secs / 60 % 60, secs % 60);
                 self.snap.push_event(Level::Info, msg);
                 self.snap.next_take += 1;
             }
@@ -272,16 +251,13 @@ impl Demo {
                 if self.ble_down_since.take().is_some() {
                     self.snap.ble.lock = TcLock::Locked;
                     self.snap.ble_link.connected = true;
-                    self.snap.push_event(
-                        Level::Info,
-                        "UltraSync BLUE reconnected: config read, notifications resubscribed",
-                    );
+                    self.snap
+                        .push_event(Level::Info, "UltraSync BLUE reconnected: config read, notifications resubscribed");
                 } else {
                     self.ble_down_since = Some(Instant::now());
                     self.snap.ble.lock = TcLock::Freewheel;
                     self.snap.ble_link.connected = false;
-                    self.snap
-                        .push_event(Level::Warn, "UltraSync BLUE disconnected, BLE clock freewheeling");
+                    self.snap.push_event(Level::Warn, "UltraSync BLUE disconnected, BLE clock freewheeling");
                 }
             }
             Fault::Ltc => {
@@ -308,8 +284,7 @@ impl Demo {
                 if self.dji_down {
                     self.snap.push_event(Level::Error, "DJI receiver detached");
                 } else {
-                    self.snap
-                        .push_event(Level::Info, "DJI receiver attached (2ca3), Stereo mode re-applied");
+                    self.snap.push_event(Level::Info, "DJI receiver attached (2ca3), Stereo mode re-applied");
                 }
             }
         }

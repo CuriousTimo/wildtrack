@@ -3,8 +3,8 @@ mod capture;
 mod commands;
 mod demo;
 mod dji;
-mod ltc;
 mod live;
+mod ltc;
 mod ltc_file;
 mod meters;
 mod recorder;
@@ -45,8 +45,9 @@ struct Cli {
     buffer: Option<u32>,
 
     /// Where takes are recorded (a dated folder is created inside).
-    #[arg(long, default_value = "/recordings")]
-    rec_dir: PathBuf,
+    /// Repeat to record every take to several drives at once.
+    #[arg(long = "rec-dir", default_value = "/recordings")]
+    rec_dirs: Vec<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -148,14 +149,10 @@ fn main() -> ExitCode {
         None => {
             let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
             let mut live = live::Live::new(live::LiveConfig {
-                audio: CaptureConfig {
-                    device: cli.audio_device,
-                    buffer_frames: cli.buffer,
-                    ..Default::default()
-                },
+                audio: CaptureConfig { device: cli.audio_device, buffer_frames: cli.buffer, ..Default::default() },
                 ltc_device: cli.ltc_device,
                 ltc_channel,
-                rec_dir: cli.rec_dir,
+                rec_dirs: cli.rec_dirs,
             });
             tui::run(&mut live).map(|()| true).map_err(Into::into)
         }
