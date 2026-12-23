@@ -1,3 +1,4 @@
+mod ble_explore;
 mod capture;
 mod commands;
 mod demo;
@@ -71,6 +72,11 @@ enum Cmd {
         #[arg(long)]
         ltc: Option<u8>,
     },
+    /// Explore BLE devices (for capturing the UltraSync BLUE protocol).
+    Ble {
+        #[command(subcommand)]
+        action: BleCmd,
+    },
     /// Put the DJI receiver in Stereo mode and show its status.
     Dji {
         /// Keep running: show changes and handle unplug/replug.
@@ -87,6 +93,24 @@ enum Cmd {
         /// Print every decoded frame.
         #[arg(short, long)]
         frames: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BleCmd {
+    /// List nearby BLE devices with advertisement data.
+    Scan {
+        /// Scan duration in seconds.
+        #[arg(short, long, default_value_t = 8)]
+        seconds: u64,
+    },
+    /// Connect, list the GATT table, read everything, then hex-dump notifications.
+    Dump {
+        /// Part of the device name or id (see `wildtrack ble scan`).
+        target: String,
+        /// How long to record notifications, in seconds.
+        #[arg(short, long, default_value_t = 30)]
+        seconds: u64,
     },
 }
 
@@ -108,6 +132,10 @@ fn main() -> ExitCode {
             })
         }
         Some(Cmd::Dji { watch }) => commands::dji(watch),
+        Some(Cmd::Ble { action: BleCmd::Scan { seconds } }) => ble_explore::scan(seconds).map(|()| true),
+        Some(Cmd::Ble { action: BleCmd::Dump { target, seconds } }) => {
+            ble_explore::dump(&target, seconds).map(|()| true)
+        }
         Some(Cmd::Ltc { file, channel, frames }) => ltc_file::analyze(&file, channel)
             .map(|report| ltc_file::print(&report, &file, frames))
             .map_err(|e| format!("{}: {e}", file.display()).into()),

@@ -5,11 +5,15 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+btleplug = "0.13.7"
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = { version = "0.18.2", features = ["realtime"] }
 dji-device = { git = "https://github.com/ShadowBitBasher/DJI-Mic-Control", rev = "9ba76880807a71d4eaba74c785dbee186a98f43b", version = "1.1.0", package = "device" }
+futures-util = "0.3.34"
 hound = "3.5.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 rtrb = "0.4.1"
 timecode-tools = "0.1.0"
+tokio = { version = "1.55.0", features = ["rt", "macros", "time"] }
+uuid = "1.30.0"

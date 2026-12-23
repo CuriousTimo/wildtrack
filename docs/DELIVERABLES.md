@@ -82,6 +82,7 @@ Record what the BLUE really does, starting from the [neoguerrero notes](https://
   It also lists the captures used (PacketLogger with the BlueSlate app on the Mac, and/or `btmon`).
 - **Needs:** the UltraSync BLUE (+ ONE master), a Mac with BlueSlate, optionally an nRF52840 sniffer.
 - **Side task:** ask the author of the notes whether they will share their spec.
+- **Tooling:** `wildtrack ble scan` (★ marks the UltraSync service/name) and `wildtrack ble dump <name>`. The dump prints the GATT table, reads every readable characteristic (frame count/config first), subscribes to all notifications and hex-dumps them with ms timestamps. It notes when exactly 10 arrive, which matches the reported unpaired limit. Save the output with `| tee dump.txt`.
 
 ### D8. BLE timecode client ⬜
 A `btleplug` client: connect, read config, read name, pair, subscribe, decode. Each notification is a jam point with an `Instant` anchor; between jams the clock freewheels with a fixed latency offset. It reconnects automatically.
