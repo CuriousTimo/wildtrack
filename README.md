@@ -54,6 +54,12 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ## Technical notes
 
+### 0. Platforms and audio backend
+- **Audio I/O goes through `cpal`**, not the `alsa` crate directly. On Linux (the Orange Pi) cpal uses ALSA; on macOS it uses CoreAudio. So Wildtrack also runs on a Linux PC or a Mac with the same hardware attached.
+- The other device crates are cross-platform too: `nusb` for DJI control and `btleplug` for BLE (BlueZ on Linux, CoreBluetooth on macOS).
+- On a laptop, LTC from the TC-1 needs an audio input. A small USB audio interface is more reliable than a laptop headset jack.
+- Every front end reads the same status snapshot, so a desktop GUI could later sit next to the TUI.
+
 ### 1. DJI USB-C Mobile Receiver (`2ca3:4011`)
 - Shows up as a 2-channel 48 kHz USB Audio Class capture device. The audio is on interface MI_01; the vendor control interface is MI_06.
 - Out of the box the screenless receiver sends a mono mix. The control protocol is already reverse-engineered:
@@ -64,7 +70,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - **Plan:** use the `protocol` and `device` crates from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`) instead of writing our own `rusb` code. Its `PROTOCOL.md` is the reference.
 
 ### 2. Deity TC-1 LTC (wired)
-- The TC-1 `A-OUT` carries an LTC signal at mic level. It goes into the RK809 mic input, captured with ALSA at 48 kHz.
+- The TC-1 `A-OUT` carries an LTC signal at mic level. It goes into the RK809 mic input, captured via `cpal` (ALSA on Linux) at 48 kHz.
 - Decode the LTC frames into SMPTE `HH:MM:SS:FF` and frame rate, using an existing crate. Candidates:
   - `timecode-tools`: MIT, no dependencies, recent.
   - `x42ltc`: a wrapper around libltc, which is proven in Ardour. LGPL; last updated in 2023.
@@ -108,7 +114,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ## Milestones
 
-- [ ] **1. Audio + LTC:** verify the TC-1 → mic input chain with ltc-lab. ALSA capture of the DJI receiver (stereo via the DJI-Mic-Control crates) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
+- [ ] **1. Audio + LTC:** verify the TC-1 → mic input chain with ltc-lab. `cpal` capture of the DJI receiver (stereo via the DJI-Mic-Control crates) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
 - [ ] **2. BLE timecode:** capture the BLUE's pairing and payload bytes, then build a `btleplug` client with the handshake, pairing and a freewheeling SMPTE clock.
 - [ ] **3. SSH terminal UI:** `ratatui` dashboard with meters, both timecode sources, device status and an event log. Grows along with milestones 1 and 2.
 - [ ] 4. BWF disk writer with `bext` + `iXML`.
