@@ -1,28 +1,30 @@
 //! BLE timecode client for the UltraSync BLUE (D8).
 //!
 //! Three parts:
-//! - [`Layout`]: where H/M/S/F sit in a notification. The real byte layout
-//!   is still unknown (D7), so it is a parameter (`--ble-layout`) that can be
-//!   tried against a live device without recompiling.
+//! - [`Layout`]: how a notification carries the timecode. The UltraSync BLUE
+//!   sends a u16 LE frame count once a second ([`Layout::ultrasync`], the
+//!   default); `--ble-layout` can still describe H/M/S/F byte fields.
 //! - [`BleClock`]: each decoded notification is a jam point tied to the
 //!   `Instant` it arrived; in between the clock freewheels. Small errors are
 //!   slewed out so BLE jitter does not make the timecode jump.
-//! - [`spawn`]: a thread that finds the BLUE, connects, reads the config
-//!   first (the known init order), subscribes and forwards notifications,
-//!   and reconnects after a drop.
+//! - [`spawn`]: a thread that finds the BLUE, connects, identifies itself
+//!   with [`PAIR_ID`], reads the config, subscribes and forwards
+//!   notifications, and reconnects after a drop.
 //!
-//! Not done yet, because the bytes are unknown: the CCID → BCID → Accept
-//! pairing. Unpaired, the BLUE reportedly stops after 10 notifications; the
-//! client detects and reports that.
+//! Pairing: the BLUE drops a connection within seconds unless the client
+//! writes its 4-byte ID to [`CCID`]. A new ID shows up in the BLUE's search
+//! (Bluetooth menu) once; choose it there and the BLUE keeps it as a known
+//! device.
 
 use std::fmt;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use btleplug::api::{Central, CharPropFlags, Peripheral as _, ScanFilter};
+use btleplug::api::{Central, CharPropFlags, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Peripheral};
 use futures_util::StreamExt;
 use timecode_tools::label::Label;
+use uuid::Uuid;
 
 use crate::ble_explore::{self, FRAME_COUNT_CONFIG, PRIMARY_TC, ULTRASYNC_SERVICE};
 use crate::ltc;
@@ -30,7 +32,8 @@ use crate::state::{Level, TcLock};
 use crate::timecode::{FrameRate, Timecode};
 
 /// Locked while notifications keep coming; after this the clock freewheels.
-const STALE_AFTER: Duration = Duration::from_secs(1);
+/// The BLUE sends one a second.
+const STALE_AFTER: Duration = Duration::from_millis(2_500);
 /// Errors up to this size are slewed out. A larger one re-jams, but only
 /// when the next packet agrees: a single late packet is ignored.
 const SLEW_LIMIT: Duration = Duration::from_millis(80);
@@ -40,13 +43,19 @@ const RECONNECT_AFTER: Duration = Duration::from_secs(2);
 const LINK_POLL: Duration = Duration::from_secs(2);
 const SCAN_FOR: Duration = Duration::from_secs(15);
 /// Notifications stopping for this long after some arrived is reported.
-const SILENT_AFTER: Duration = Duration::from_secs(2);
-/// The reported unpaired limit.
-const UNPAIRED_LIMIT: u64 = 10;
+const SILENT_AFTER: Duration = Duration::from_secs(3);
+/// The ID this recorder pairs with: shown as "WTRK" on the BLUE.
+pub const PAIR_ID: [u8; 4] = *b"WTRK";
+/// Where the client writes its ID (the BLUE's CCID).
+pub const CCID: Uuid = Uuid::from_u128(0xb41d8bd4_a042_4fb4_9509_9bd3036d1ea2);
+/// A frame count wraps here.
+const COUNT_WRAP: f64 = 65_536.0;
 
 /// Where the timecode sits in a notification payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    /// The payload starts with a u16 LE frame count; h/m/s/f are unused.
+    pub count: bool,
     pub h: usize,
     pub m: usize,
     pub s: usize,
@@ -60,10 +69,31 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Parses `h=0,m=1,s=2,f=3[,bcd][,fps=25|23.976|29.97|…][,df][,lat=ms]`.
+    /// The UltraSync BLUE: a frame count at 25 fps.
+    pub fn ultrasync() -> Self {
+        Self { count: true, ..Self::fields(0, 0, 0, 0) }
+    }
+
+    fn fields(h: usize, m: usize, s: usize, f: usize) -> Self {
+        Self {
+            count: false,
+            h,
+            m,
+            s,
+            f,
+            bcd: false,
+            rate: FrameRate::FPS_25,
+            drop_frame: false,
+            latency: Duration::ZERO,
+        }
+    }
+
+    /// Parses `count` or `h=0,m=1,s=2,f=3[,bcd]`, then
+    /// `[,fps=25|23.976|29.97|…][,df][,lat=ms]`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let (mut h, mut m, mut s, mut f) = (None, None, None, None);
         let mut layout = Self {
+            count: false,
             h: 0,
             m: 0,
             s: 0,
@@ -82,6 +112,7 @@ impl Layout {
                 "m" => m = Some(offset()?),
                 "s" => s = Some(offset()?),
                 "f" => f = Some(offset()?),
+                "count" => layout.count = true,
                 "bcd" => layout.bcd = true,
                 "df" => layout.drop_frame = true,
                 "fps" => layout.rate = parse_rate(value)?,
@@ -92,17 +123,32 @@ impl Layout {
                     }
                     layout.latency = Duration::from_secs_f64(ms / 1000.0);
                 }
-                _ => return Err(format!("unknown key \"{key}\" (use h, m, s, f, bcd, fps, df, lat)")),
+                _ => return Err(format!("unknown key \"{key}\" (use count, h, m, s, f, bcd, fps, df, lat)")),
             }
         }
         match (h, m, s, f) {
+            _ if layout.count => Ok(layout),
             (Some(h), Some(m), Some(s), Some(f)) => Ok(Self { h, m, s, f, ..layout }),
-            _ => Err("h, m, s and f are all required, e.g. h=0,m=1,s=2,f=3".into()),
+            _ => Err("use count, or give h, m, s and f, e.g. h=0,m=1,s=2,f=3".into()),
+        }
+    }
+
+    /// Where the decoded frame number wraps: a day for a label, 65536 for a
+    /// frame count.
+    fn wrap(&self) -> f64 {
+        if self.count {
+            COUNT_WRAP
+        } else {
+            timecode_tools::label::frames_per_day(self.rate.nominal(), self.drop_frame) as f64
         }
     }
 
     /// The timecode in `data`, or `None` if it is too short or out of range.
     pub fn decode(&self, data: &[u8]) -> Option<Timecode> {
+        if self.count {
+            let frames = u16::from_le_bytes([*data.first()?, *data.get(1)?]);
+            return Some(ltc::timecode_at(f64::from(frames), self.rate, self.drop_frame));
+        }
         let field = |i: usize| -> Option<u8> {
             let b = *data.get(i)?;
             if self.bcd {
@@ -120,7 +166,11 @@ impl Layout {
 
 impl fmt::Display for Layout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "h={},m={},s={},f={},fps={}", self.h, self.m, self.s, self.f, self.rate.label())?;
+        if self.count {
+            write!(f, "count,fps={}", self.rate.label())?;
+        } else {
+            write!(f, "h={},m={},s={},f={},fps={}", self.h, self.m, self.s, self.f, self.rate.label())?;
+        }
         if self.bcd {
             write!(f, ",bcd")?;
         }
@@ -156,6 +206,8 @@ pub struct BleClock {
     rate: FrameRate,
     drop_frame: bool,
     latency: Duration,
+    /// Where a decoded frame number wraps (see [`Layout::wrap`]).
+    wrap: f64,
     /// (when, frames since midnight at that moment).
     anchor: Option<(Instant, f64)>,
     last_jam: Option<Instant>,
@@ -181,6 +233,7 @@ impl BleClock {
             rate: layout.rate,
             drop_frame: layout.drop_frame,
             latency: layout.latency,
+            wrap: layout.wrap(),
             anchor: None,
             last_jam: None,
             outlier: None,
@@ -210,9 +263,12 @@ impl BleClock {
                 Jam::First
             }
             Some(predicted) => {
-                // The clock is not wrapped at midnight; the label is.
-                let day = timecode_tools::label::frames_per_day(self.rate.nominal(), self.drop_frame) as f64;
-                let error = (measured - predicted + day / 2.0).rem_euclid(day) - day / 2.0;
+                // The clock does not wrap; the decoded value does (midnight,
+                // or 65536 for a frame count), so it is taken near the clock.
+                let wrap = self.wrap;
+                let error = (measured - predicted + wrap / 2.0).rem_euclid(wrap) - wrap / 2.0;
+                // Whole wraps only, so the value itself stays exact.
+                let measured = measured + ((predicted - measured) / wrap).round() * wrap;
                 let limit = SLEW_LIMIT.as_secs_f64() * fps;
                 // A stale anchor (after a gap) is re-jammed rather than slewed.
                 let fresh = self.last_jam.is_some_and(|t| at.saturating_duration_since(t) < STALE_AFTER);
@@ -380,7 +436,13 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
     out.last_error = None;
     let chars = peripheral.characteristics();
 
-    // Known init order: frame count / config first, then subscribe.
+    // Identify at once: the BLUE drops an unknown client within seconds.
+    let Some(ccid) = chars.iter().find(|c| c.uuid == CCID) else {
+        return Err(format!("{name} has no pairing characteristic (wrong device?)").into());
+    };
+    peripheral.write(ccid, &PAIR_ID, WriteType::WithResponse).await?;
+
+    // Then the frame count / config, then subscribe.
     if let Some(c) = chars.iter().find(|c| c.uuid == FRAME_COUNT_CONFIG && c.properties.contains(CharPropFlags::READ)) {
         match peripheral.read(c).await {
             Ok(v) => out.event(Level::Info, format!("BLE config read: {}", ble_explore::hex(&v))),
@@ -407,7 +469,6 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
     }
     let subscribed: Vec<String> = picked.iter().map(|c| c.uuid.to_string()).collect();
     out.event(Level::Info, format!("UltraSync BLUE {name} connected, subscribed to {}", subscribed.join(", ")));
-    out.event(Level::Warn, "BLE pairing (CCID/BCID) is not implemented yet: the BLUE may stop after 10 packets");
     if !out.send(BleUpdate::Link { connected: true, rssi_dbm: rssi(peripheral).await }) {
         return Ok(Ended::Closed);
     }
@@ -440,8 +501,11 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
                     && t.elapsed() >= SILENT_AFTER
                 {
                     silence_reported = true;
-                    let hint = if count == UNPAIRED_LIMIT { ": exactly 10, the unpaired limit" } else { "" };
-                    out.event(Level::Warn, format!("BLE notifications stopped after {count} packets{hint}"));
+                    let id = String::from_utf8_lossy(&PAIR_ID);
+                    out.event(
+                        Level::Warn,
+                        format!("BLE notifications stopped after {count} packets (is {id} paired on the BLUE?)"),
+                    );
                 }
             }
         }
@@ -513,6 +577,29 @@ mod tests {
         assert!(Layout::parse("h=0,m=1,s=2,f=x").is_err());
         assert!(Layout::parse("h=0,m=1,s=2,f=3,fps=26").is_err());
         assert!(Layout::parse("h=0,m=1,s=2,f=3,speed=1").is_err());
+        assert_eq!(Layout::parse("count").unwrap(), Layout::ultrasync());
+        assert_eq!(Layout::parse(&Layout::ultrasync().to_string()).unwrap(), Layout::ultrasync());
+    }
+
+    #[test]
+    fn decodes_the_blue_frame_count() {
+        // Captured from the BLUE while its display showed about 00:29:35.
+        let l = Layout::ultrasync();
+        assert_eq!(l.decode(&[0x46, 0xad]).unwrap().to_string(), "00:29:34:08");
+        assert!(l.decode(&[0x46]).is_none(), "too short");
+    }
+
+    #[test]
+    fn a_frame_count_keeps_counting_past_its_wrap() {
+        let mut clock = BleClock::new(&Layout::ultrasync());
+        clock.set_connected(true);
+        let t0 = Instant::now();
+        // 65535 frames = 00:43:41:10; one second later the count has wrapped.
+        clock.jam(t0, ltc::timecode_at(65_535.0, FrameRate::FPS_25, false));
+        let t1 = t0 + Duration::from_secs(1);
+        let wrapped = Layout::ultrasync().decode(&24u16.to_le_bytes()).unwrap();
+        assert_eq!(clock.jam(t1, wrapped), Jam::Slewed);
+        assert_eq!(clock.now(t1).1.unwrap().to_string(), "00:43:42:10");
     }
 
     #[test]
@@ -541,8 +628,8 @@ mod tests {
         assert_eq!(clock.jam(t0, tc(10, 0, 0, 0)), Jam::First);
         let (lock, at) = clock.now(t0 + Duration::from_millis(500));
         assert_eq!((lock, at.unwrap().to_string()), (TcLock::Locked, "10:00:00:12".into()));
-        let (lock, at) = clock.now(t0 + Duration::from_millis(2_040));
-        assert_eq!((lock, at.unwrap().to_string()), (TcLock::Freewheel, "10:00:02:01".into()));
+        let (lock, at) = clock.now(t0 + Duration::from_millis(3_040));
+        assert_eq!((lock, at.unwrap().to_string()), (TcLock::Freewheel, "10:00:03:01".into()));
         clock.set_connected(false);
         assert_eq!(clock.now(t0 + Duration::from_millis(100)).0, TcLock::Freewheel);
     }

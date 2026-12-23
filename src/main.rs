@@ -76,8 +76,9 @@ struct Cli {
     #[arg(long)]
     ble_device: Option<String>,
 
-    /// Where the timecode sits in a BLE notification (unknown until captured):
-    /// h=0,m=1,s=2,f=3[,bcd][,fps=25][,df][,lat=ms]. Implies --ble.
+    /// How a BLE notification carries the timecode [default: count, the
+    /// UltraSync BLUE frame count]: count or h=0,m=1,s=2,f=3[,bcd], then
+    /// [,fps=25][,df][,lat=ms]. Implies --ble.
     #[arg(long, value_parser = ble_tc::Layout::parse)]
     ble_layout: Option<ble_tc::Layout>,
 
@@ -281,8 +282,10 @@ fn live_engine(cli: Cli) -> std::io::Result<engine::Engine> {
         ltc_channel,
         rec_dirs: cli.rec_dirs,
         format: cli.format,
-        ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some())
-            .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
+        ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some()).then_some(ble_tc::BleConfig {
+            target: cli.ble_device,
+            layout: Some(cli.ble_layout.unwrap_or_else(ble_tc::Layout::ultrasync)),
+        }),
         notes,
     };
     engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)
