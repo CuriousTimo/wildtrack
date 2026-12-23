@@ -166,7 +166,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - Treat each notification as a jam point: freewheel locally in between and apply a fixed latency offset.
 - Tie each frame to `std::time::Instant` to absorb BLE jitter. Freewheel if the connection drops, and reconnect automatically.
 - Phase 2: a software PLL / adaptive resampler (`rubato`) to correct crystal drift in long takes.
-- Idea for later: **act as an UltraSync BLUE** (BLE peripheral, `bluer`) so TC-1 timecode can reach an iPhone app. That needs the BLUE's side of the handshake too, and nobody has done it publicly yet.
+- Acting as an UltraSync BLUE towards an iPhone app was looked into and dropped (D15 in [docs/DELIVERABLES.md](docs/DELIVERABLES.md)).
 
 ### 4. File format
 - Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
@@ -196,7 +196,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - [ ] **Phase 1, audio + LTC:** base setup, LTC chain test, capture, DJI control, LTC decoder, TUI on live data (D1–D6).
 - [x] SSH terminal UI with simulated devices (`--demo`).
 - [ ] **Phase 2, BLE timecode:** protocol capture, BLE client, TUI on live data (D7–D9).
-- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction, UltraSync emulation (D10–D15), web GUI (D16).
+- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction (D10–D14), web GUI (D16). Option: Deity TC-2 over Bluetooth (D17).
 
 Deliverables with acceptance criteria and open decisions: [docs/DELIVERABLES.md](docs/DELIVERABLES.md).
 
