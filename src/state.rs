@@ -1,0 +1,232 @@
+//! Recorder status as seen by the user interfaces.
+//!
+//! A [`Source`] produces a [`Snapshot`] that UIs (the SSH TUI now, the hardware
+//! display later) render. Real backends will fill it from lock-free state that
+//! the audio/BLE threads publish; the demo source fakes it.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use chrono::NaiveTime;
+
+use crate::timecode::{FrameRate, Timecode};
+
+pub const MAX_EVENTS: usize = 200;
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub recording: Option<Recording>,
+    pub next_take: u32,
+    /// Remaining recording time on the target storage.
+    pub storage_left_secs: u64,
+    pub rec_dir: String,
+    pub channels: Vec<ChannelMeter>,
+    pub ltc: TcSource,
+    pub ble: TcSource,
+    /// LTC minus BLE, in milliseconds, when both have a timecode.
+    pub ltc_ble_offset_ms: Option<f32>,
+    pub dji: DjiStatus,
+    pub mic_in: MicInStatus,
+    pub ble_link: BleLink,
+    pub events: VecDeque<Event>,
+    pub demo: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Recording {
+    pub take: u32,
+    pub started: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelMeter {
+    pub name: String,
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub peak_hold_db: f32,
+    /// Latched clip indicator.
+    pub clipped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcLock {
+    NoSignal,
+    Locked,
+    Freewheel,
+}
+
+impl TcLock {
+    pub fn label(self) -> &'static str {
+        match self {
+            TcLock::NoSignal => "NOSIG",
+            TcLock::Locked => "LOCK",
+            TcLock::Freewheel => "FREE",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TcSource {
+    /// Short name: "LTC" or "BLE".
+    pub name: &'static str,
+    /// Device behind it: "Deity TC-1", "UltraSync BLUE".
+    pub device: &'static str,
+    pub lock: TcLock,
+    pub timecode: Option<Timecode>,
+    pub rate: FrameRate,
+}
+
+#[derive(Clone, Debug)]
+pub struct DjiStatus {
+    pub connected: bool,
+    pub stereo: bool,
+    pub gain_db: i8,
+    pub tx: [TxStatus; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct TxStatus {
+    pub name: &'static str,
+    pub battery_pct: Option<u8>,
+    pub link: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MicInStatus {
+    pub device: &'static str,
+    pub sample_rate: u32,
+    pub open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BleLink {
+    pub connected: bool,
+    pub rssi_dbm: Option<i16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub at: NaiveTime,
+    pub level: Level,
+    pub text: String,
+}
+
+impl Snapshot {
+    /// The timecode the recorder stamps files with: a locked source first
+    /// (LTC before BLE), then a freewheeling one.
+    pub fn master(&self) -> Option<&TcSource> {
+        let sources = [&self.ltc, &self.ble];
+        let with = |lock| {
+            sources
+                .into_iter()
+                .find(|s| s.lock == lock && s.timecode.is_some())
+        };
+        with(TcLock::Locked).or_else(|| with(TcLock::Freewheel))
+    }
+
+    pub fn push_event(&mut self, level: Level, text: impl Into<String>) {
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(Event {
+            at: chrono::Local::now().time(),
+            level,
+            text: text.into(),
+        });
+    }
+}
+
+/// User actions the UI forwards to the backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    ToggleRecord,
+    Mark,
+    /// Demo only: simulate a device dropping out / coming back.
+    SimulateFault(Fault),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Ble,
+    Ltc,
+    Dji,
+}
+
+pub trait Source {
+    fn snapshot(&mut self) -> &Snapshot;
+    fn command(&mut self, cmd: Command);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src(name: &'static str, lock: TcLock, tc: bool) -> TcSource {
+        TcSource {
+            name,
+            device: "",
+            lock,
+            timecode: tc.then(|| Timecode::from_frames(0, 25)),
+            rate: FrameRate::FPS_25,
+        }
+    }
+
+    fn snap(ltc: TcSource, ble: TcSource) -> Snapshot {
+        Snapshot {
+            recording: None,
+            next_take: 1,
+            storage_left_secs: 0,
+            rec_dir: String::new(),
+            channels: vec![],
+            ltc,
+            ble,
+            ltc_ble_offset_ms: None,
+            dji: DjiStatus {
+                connected: false,
+                stereo: false,
+                gain_db: 0,
+                tx: [
+                    TxStatus { name: "", battery_pct: None, link: false },
+                    TxStatus { name: "", battery_pct: None, link: false },
+                ],
+            },
+            mic_in: MicInStatus { device: "", sample_rate: 48_000, open: false },
+            ble_link: BleLink { connected: false, rssi_dbm: None },
+            events: VecDeque::new(),
+            demo: true,
+        }
+    }
+
+    #[test]
+    fn master_prefers_locked_ltc() {
+        let s = snap(src("LTC", TcLock::Locked, true), src("BLE", TcLock::Locked, true));
+        assert_eq!(s.master().unwrap().name, "LTC");
+    }
+
+    #[test]
+    fn master_falls_back_to_locked_ble_then_freewheel() {
+        let s = snap(src("LTC", TcLock::NoSignal, false), src("BLE", TcLock::Locked, true));
+        assert_eq!(s.master().unwrap().name, "BLE");
+        let s = snap(src("LTC", TcLock::Freewheel, true), src("BLE", TcLock::NoSignal, false));
+        assert_eq!(s.master().unwrap().name, "LTC");
+        let s = snap(src("LTC", TcLock::NoSignal, false), src("BLE", TcLock::NoSignal, false));
+        assert!(s.master().is_none());
+    }
+
+    #[test]
+    fn event_log_is_bounded() {
+        let mut s = snap(src("LTC", TcLock::NoSignal, false), src("BLE", TcLock::NoSignal, false));
+        for i in 0..MAX_EVENTS + 5 {
+            s.push_event(Level::Info, format!("e{i}"));
+        }
+        assert_eq!(s.events.len(), MAX_EVENTS);
+        assert_eq!(s.events.front().unwrap().text, "e5");
+    }
+}

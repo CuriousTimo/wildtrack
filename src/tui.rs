@@ -1,0 +1,498 @@
+//! Full-screen terminal UI for testing and debugging over SSH.
+//!
+//! Renders a [`Snapshot`] at ~25 fps and forwards key presses as [`Command`]s.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Row, Table};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::state::{ChannelMeter, Command, Fault, Level, Snapshot, Source, TcLock};
+use crate::timecode::Timecode;
+
+const FRAME_TIME: Duration = Duration::from_millis(40);
+const MIN_W: u16 = 80;
+const MIN_H: u16 = 24;
+const METER_MIN_DB: f32 = -60.0;
+const LABEL_W: usize = 17;
+const VALUE_W: usize = 22;
+
+pub fn run(source: &mut impl Source) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, source);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source) -> io::Result<()> {
+    let mut next_frame = Instant::now();
+    loop {
+        let snap = source.snapshot();
+        terminal.draw(|f| draw(f, snap))?;
+
+        next_frame = (next_frame + FRAME_TIME).max(Instant::now());
+        while event::poll(next_frame.saturating_duration_since(Instant::now()))? {
+            let Event::Key(key) = event::read()? else { continue };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                return Ok(());
+            }
+            let cmd = match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('r') | KeyCode::Char(' ') => Command::ToggleRecord,
+                KeyCode::Char('m') => Command::Mark,
+                KeyCode::Char('l') => Command::SimulateFault(Fault::Ltc),
+                KeyCode::Char('b') => Command::SimulateFault(Fault::Ble),
+                KeyCode::Char('u') => Command::SimulateFault(Fault::Dji),
+                _ => continue,
+            };
+            source.command(cmd);
+        }
+    }
+}
+
+fn draw(f: &mut Frame, s: &Snapshot) {
+    let area = f.area();
+    if area.width < MIN_W || area.height < MIN_H {
+        let msg = format!(
+            "Terminal too small: {}x{}, need {MIN_W}x{MIN_H}",
+            area.width, area.height
+        );
+        let y = area.y + area.height / 2;
+        f.render_widget(
+            Paragraph::new(msg).alignment(Alignment::Center),
+            Rect { y, height: 1, ..area },
+        );
+        return;
+    }
+
+    let meter_h = s.channels.len() as u16 + 3;
+    let [header, tc, meters, lower, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(7),
+        Constraint::Length(meter_h),
+        Constraint::Min(6),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let [devices, events] =
+        Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(lower);
+
+    draw_header(f, header, s);
+    draw_timecode(f, tc, s);
+    draw_meters(f, meters, s);
+    draw_devices(f, devices, s);
+    draw_events(f, events, s);
+    draw_footer(f, footer, s);
+}
+
+fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let state = match &s.recording {
+        Some(rec) => Span::styled(
+            format!(" ● REC T{:03}  {} ", rec.take, hms(rec.started.elapsed().as_secs())),
+            Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        None => Span::styled(
+            format!(" STBY  next T{:03} ", s.next_take),
+            Style::new().fg(Color::Black).bg(Color::Gray),
+        ),
+    };
+    let mut left = vec![
+        Span::styled(" WILDTRACK ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        state,
+    ];
+    if s.demo {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(" DEMO ", Style::new().fg(Color::Black).bg(Color::Yellow)));
+    }
+    let left_width: usize = left.iter().map(|sp| sp.width()).sum();
+    let right = format!(
+        "{} left on {}   {} ",
+        storage(s.storage_left_secs),
+        s.rec_dir,
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    f.render_widget(Paragraph::new(Line::from(left)), area);
+    // Skip the right half on narrow terminals rather than overwrite the state.
+    if left_width + right.len() < area.width as usize {
+        f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
+    }
+}
+
+fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let [big, sources] =
+        Layout::horizontal([Constraint::Length(44), Constraint::Min(30)]).areas(area);
+
+    let (title, color, tc) = match s.master() {
+        Some(m) => (
+            format!(" TC · {} ({}) · {} fps · {} ", m.name, m.device, m.rate.label(), m.lock.label()),
+            lock_color(m.lock),
+            m.timecode,
+        ),
+        None => (" TC · no source ".to_string(), Color::Red, None),
+    };
+    let lines: Vec<Line> = big_digits(tc)
+        .into_iter()
+        .map(|row| Line::styled(row, Style::new().fg(color)))
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .block(Block::bordered().title(title)),
+        big,
+    );
+
+    let rows = [&s.ltc, &s.ble].map(|src| {
+        Row::new(vec![
+            Span::raw(src.name),
+            Span::raw(src.timecode.map_or("--:--:--:--".into(), |t| t.to_string())),
+            Span::raw(src.rate.label()),
+            Span::styled(
+                src.lock.label(),
+                Style::new().fg(lock_color(src.lock)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(src.device, dim()),
+        ])
+    });
+    let offset = match s.ltc_ble_offset_ms {
+        Some(ms) => {
+            let frame_ms = 1000.0 * s.ltc.rate.den as f32 / s.ltc.rate.num as f32;
+            format!(" LTC−BLE {ms:+.1} ms ({:+.2} fr) ", ms / frame_ms)
+        }
+        None => " LTC−BLE n/a ".to_string(),
+    };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(4),
+            Constraint::Length(11),
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Min(0),
+        ],
+    )
+    .header(Row::new(["Src", "Timecode", "fps", "Lock", "Device"]).style(dim()))
+    .block(Block::bordered().title(" Sources ").title_bottom(offset));
+    f.render_widget(table, sources);
+}
+
+fn draw_meters(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let block = Block::bordered().title(" Levels (dBFS) ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let bar_w = (inner.width as usize).saturating_sub(LABEL_W + VALUE_W);
+    let mut lines: Vec<Line> = s.channels.iter().map(|ch| meter_line(ch, bar_w)).collect();
+    lines.push(scale_line(bar_w));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn meter_line(ch: &ChannelMeter, bar_w: usize) -> Line<'static> {
+    let name: String = ch.name.chars().take(LABEL_W - 1).collect();
+    let mut spans = vec![Span::raw(format!("{name:<w$} ", w = LABEL_W - 1))];
+
+    let rms = db_to_cells(ch.rms_db, bar_w);
+    let peak = db_to_cells(ch.peak_db, bar_w);
+    let hold = db_to_cells(ch.peak_hold_db, bar_w).checked_sub(1);
+    for i in 0..bar_w {
+        let zone = Style::new().fg(zone_color(cell_db(i, bar_w)));
+        let span = if i < rms {
+            Span::styled("█", zone)
+        } else if i < peak {
+            Span::styled("▒", zone)
+        } else if Some(i) == hold {
+            Span::styled("▌", zone)
+        } else {
+            Span::styled("·", dim())
+        };
+        spans.push(span);
+    }
+
+    spans.push(Span::raw(format!(" {:>6} pk {:>6} ", db_text(ch.rms_db), db_text(ch.peak_db))));
+    spans.push(if ch.clipped {
+        Span::styled("CLIP", Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD))
+    } else {
+        Span::raw("    ")
+    });
+    Line::from(spans)
+}
+
+fn scale_line(bar_w: usize) -> Line<'static> {
+    let mut cells = vec![' '; bar_w + 2];
+    for db in [-48, -36, -24, -18, -12, -6, 0] {
+        let label = db.to_string();
+        let pos = db_to_cells(db as f32, bar_w).min(bar_w);
+        let start = pos.saturating_sub(label.len() / 2).min(cells.len() - label.len());
+        let free = cells[start.saturating_sub(1)..start + label.len()]
+            .iter()
+            .all(|c| *c == ' ');
+        if free {
+            cells.splice(start..start + label.len(), label.chars());
+        }
+    }
+    let scale: String = cells.into_iter().collect();
+    Line::from(vec![Span::raw(" ".repeat(LABEL_W)), Span::styled(scale, dim())])
+}
+
+fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let d = &s.dji;
+    let mut lines = vec![Line::from(vec![
+        Span::raw("DJI RX     "),
+        dot(d.connected),
+        Span::raw(if d.connected { " attached  " } else { " detached  " }),
+        Span::styled(
+            if d.stereo { "Stereo" } else { "Mono  " },
+            Style::new().fg(if d.stereo { Color::Green } else { Color::Yellow }),
+        ),
+        Span::raw(format!("  gain {:+} dB", d.gain_db)),
+    ])];
+    for (i, tx) in d.tx.iter().enumerate() {
+        let mut spans = vec![Span::raw(format!("  TX{} {:<13}", i + 1, tx.name))];
+        spans.extend(battery(tx.battery_pct));
+        spans.push(Span::raw("  "));
+        spans.push(if tx.link {
+            Span::styled("RF ok", Style::new().fg(Color::Green))
+        } else {
+            Span::styled("no RF", Style::new().fg(Color::Red))
+        });
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(vec![
+        Span::raw("Mic in     "),
+        dot(s.mic_in.open),
+        Span::raw(format!(" {} · {} kHz", s.mic_in.device, s.mic_in.sample_rate / 1000)),
+    ]));
+    let ble = &s.ble_link;
+    let ble_text = match (ble.connected, ble.rssi_dbm) {
+        (true, Some(rssi)) => format!(" connected · RSSI {rssi} dBm"),
+        (true, None) => " connected".to_string(),
+        (false, _) => " disconnected".to_string(),
+    };
+    lines.push(Line::from(vec![Span::raw("UltraSync  "), dot(ble.connected), Span::raw(ble_text)]));
+
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Devices ")), area);
+}
+
+fn draw_events(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let block = Block::bordered().title(" Events ");
+    let rows = block.inner(area).height as usize;
+    let skip = s.events.len().saturating_sub(rows);
+    let lines: Vec<Line> = s
+        .events
+        .iter()
+        .skip(skip)
+        .map(|e| {
+            let (tag, color) = match e.level {
+                Level::Info => ("INFO", Color::Gray),
+                Level::Warn => ("WARN", Color::Yellow),
+                Level::Error => ("ERR ", Color::Red),
+            };
+            Line::from(vec![
+                Span::styled(e.at.format("%H:%M:%S ").to_string(), dim()),
+                Span::styled(tag, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::raw(e.text.clone()),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let key = |k: &'static str| Span::styled(k, Style::new().fg(Color::Black).bg(Color::Gray));
+    let mut spans = vec![
+        key(" q "),
+        Span::raw(" quit  "),
+        key(" r "),
+        Span::raw(" rec/stop  "),
+        key(" m "),
+        Span::raw(" mark"),
+    ];
+    if s.demo {
+        spans.extend([
+            Span::styled("   simulate: ", dim()),
+            key(" l "),
+            Span::raw(" LTC  "),
+            key(" b "),
+            Span::raw(" BLE  "),
+            key(" u "),
+            Span::raw(" DJI unplug"),
+        ]);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+// ---------- helpers ----------
+
+const DIGITS: [[&str; 5]; 10] = [
+    ["███", "█ █", "█ █", "█ █", "███"],
+    [" █ ", "██ ", " █ ", " █ ", "███"],
+    ["███", "  █", "███", "█  ", "███"],
+    ["███", "  █", "███", "  █", "███"],
+    ["█ █", "█ █", "███", "  █", "  █"],
+    ["███", "█  ", "███", "  █", "███"],
+    ["███", "█  ", "███", "█ █", "███"],
+    ["███", "  █", "  █", "  █", "  █"],
+    ["███", "█ █", "███", "█ █", "███"],
+    ["███", "█ █", "███", "  █", "███"],
+];
+
+/// Five rows of block glyphs for `HH:MM:SS:FF` (or dashes without a timecode).
+fn big_digits(tc: Option<Timecode>) -> [String; 5] {
+    let text = tc.map_or("--:--:--:--".to_string(), |t| t.to_string());
+    let mut rows: [String; 5] = Default::default();
+    for (i, ch) in text.chars().enumerate() {
+        let glyph = match ch {
+            '0'..='9' => DIGITS[ch as usize - '0' as usize],
+            ':' => [" ", "█", " ", "█", " "],
+            _ => ["   ", "   ", "███", "   ", "   "],
+        };
+        for (row, part) in rows.iter_mut().zip(glyph) {
+            if i > 0 {
+                row.push(' ');
+            }
+            row.push_str(part);
+        }
+    }
+    rows
+}
+
+fn db_to_cells(db: f32, width: usize) -> usize {
+    let frac = ((db - METER_MIN_DB) / -METER_MIN_DB).clamp(0.0, 1.0);
+    (frac * width as f32).round() as usize
+}
+
+fn cell_db(i: usize, width: usize) -> f32 {
+    METER_MIN_DB + -METER_MIN_DB * (i as f32 + 0.5) / width as f32
+}
+
+fn zone_color(db: f32) -> Color {
+    if db >= -6.0 {
+        Color::Red
+    } else if db >= -12.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn db_text(db: f32) -> String {
+    if db <= METER_MIN_DB { "-inf".into() } else { format!("{db:.1}") }
+}
+
+fn lock_color(lock: TcLock) -> Color {
+    match lock {
+        TcLock::Locked => Color::Green,
+        TcLock::Freewheel => Color::Yellow,
+        TcLock::NoSignal => Color::Red,
+    }
+}
+
+fn dot(ok: bool) -> Span<'static> {
+    if ok {
+        Span::styled("●", Style::new().fg(Color::Green))
+    } else {
+        Span::styled("○", Style::new().fg(Color::Red))
+    }
+}
+
+fn battery(pct: Option<u8>) -> Vec<Span<'static>> {
+    let Some(pct) = pct else {
+        return vec![Span::styled("▯▯▯▯▯   --", dim())];
+    };
+    let color = match pct {
+        0..20 => Color::Red,
+        20..40 => Color::Yellow,
+        _ => Color::Green,
+    };
+    let full = (pct as usize).div_ceil(20).min(5);
+    vec![
+        Span::styled("▮".repeat(full), Style::new().fg(color)),
+        Span::styled("▯".repeat(5 - full), dim()),
+        Span::raw(format!(" {pct:>3}%")),
+    ]
+}
+
+fn dim() -> Style {
+    Style::new().fg(Color::DarkGray)
+}
+
+fn hms(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+fn storage(secs: u64) -> String {
+    format!("{}h{:02}m", secs / 3600, secs / 60 % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::Demo;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn meter_cells_map_db_range() {
+        assert_eq!(db_to_cells(-60.0, 60), 0);
+        assert_eq!(db_to_cells(-90.0, 60), 0);
+        assert_eq!(db_to_cells(-30.0, 60), 30);
+        assert_eq!(db_to_cells(0.0, 60), 60);
+        assert_eq!(db_to_cells(3.0, 60), 60);
+    }
+
+    #[test]
+    fn big_digits_are_aligned() {
+        let rows = big_digits(Some(Timecode::from_frames(910_814, 25)));
+        let w = rows[0].chars().count();
+        assert!(rows.iter().all(|r| r.chars().count() == w));
+        assert_eq!(w, 37);
+        let dashes = big_digits(None);
+        assert_eq!(dashes[0].chars().count(), 37);
+    }
+
+    #[test]
+    fn renders_demo_at_minimum_size() {
+        let mut demo = Demo::new();
+        let mut term = Terminal::new(TestBackend::new(MIN_W, MIN_H)).unwrap();
+        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        for needle in ["WILDTRACK", "Sources", "Levels", "Devices", "Events", "CH1 DJI Mic 2"] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+    }
+
+    /// `cargo test print_demo_screen -- --ignored --nocapture` prints the
+    /// demo screen as plain text, handy for checking the layout.
+    #[test]
+    #[ignore]
+    fn print_demo_screen() {
+        let mut demo = Demo::new();
+        demo.command(Command::ToggleRecord);
+        demo.command(Command::SimulateFault(Fault::Ble));
+        let (w, h) = (100, 30);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..h {
+            let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            println!("{row}");
+        }
+    }
+
+    #[test]
+    fn too_small_terminal_shows_message() {
+        let mut demo = Demo::new();
+        let mut term = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("too small"));
+    }
+}

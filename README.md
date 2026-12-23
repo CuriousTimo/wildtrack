@@ -19,6 +19,14 @@ Wildtrack records isolated multi-track audio from a **DJI Mic Series Mobile Rece
 
 Everything else waits until these work on hardware: the BWF writer, the hardware display, the buttons and the systemd service.
 
+## Try the terminal UI
+
+```sh
+cargo run -- --demo
+```
+
+This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
+
 ---
 
 ## Hardware
