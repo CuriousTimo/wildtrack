@@ -104,11 +104,13 @@ impl LtcInput {
         Ok(out)
     }
 
+    #[allow(dead_code)] // for the live TUI (D6)
     pub fn locked(&self) -> bool {
         self.rx.locked()
     }
 
     /// Recent peak level of the LTC channel in dBFS.
+    #[allow(dead_code)] // for the live TUI (D6)
     pub fn level_dbfs(&self) -> f32 {
         let peak = self.rx.level().max(1e-6);
         (20.0 * peak.log10()) as f32

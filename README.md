@@ -27,6 +27,19 @@ cargo run -- --demo
 
 This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
 
+## Check a TC-1 recording
+
+Record a few seconds from the mic input on the Orange Pi (find the card with `arecord -l`), then decode it:
+
+```sh
+arecord -D plughw:<card>,0 -f S16_LE -r 48000 -c 2 -d 20 tc1.wav
+wildtrack ltc tc1.wav            # LTC on channel 1
+wildtrack ltc tc1.wav -c 2       # or on channel 2
+wildtrack ltc tc1.wav --frames   # list every frame
+```
+
+It reports the peak level, lock/loss/jump events, the first and last timecode, the frame rate (23.976 and 29.97 are told apart from 24 and 30) and the timecode at sample 0 with its bext `time_reference`. The exit code is 0 when LTC was found, 1 when not, and 2 on an error.
+
 ---
 
 ## Hardware

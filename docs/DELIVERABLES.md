@@ -18,7 +18,7 @@ Armbian (Debian 12 Bookworm) runs on the CM4 + Base Board, reachable over SSH, w
 ### D2. LTC signal chain verified 🧑 ⬜
 The TC-1 `A-OUT` goes through the TRRS splitter into the RK809 mic input, and LTC decodes reliably, before any Wildtrack code exists.
 - **Done when:**
-  - ltc-lab (`--features live`) on the Orange Pi shows rolling TC that matches the TC-1 display for at least 10 minutes, without dropouts.
+  - A 10-minute `arecord` capture decoded with `wildtrack ltc` shows 0 losses and 0 jumps, and its timecode matches the TC-1 display. ltc-lab (`--features live`) can be used as a live cross-check.
   - The working mic gain / ALSA mixer settings are written down in the README.
 - **Needs:** D1, the TC-1, the splitter cable.
 
