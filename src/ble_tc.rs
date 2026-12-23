@@ -1,20 +1,28 @@
 //! BLE timecode client for the UltraSync BLUE (D8).
 //!
 //! Three parts:
-//! - [`Layout`]: how a notification carries the timecode. The UltraSync BLUE
-//!   sends a u16 LE frame count once a second ([`Layout::ultrasync`], the
-//!   default); `--ble-layout` can still describe H/M/S/F byte fields.
+//! - [`Layout`]: where the timecode sits in a packet. For the UltraSync BLUE
+//!   that is its timecode state ([`TC_STATE`], H/M/S/F in bytes 2–5,
+//!   [`Layout::ultrasync`], the default); `--ble-layout` can describe others,
+//!   or `count` for the bare u16 frame count of the notification.
 //! - [`BleClock`]: each decoded notification is a jam point tied to the
 //!   `Instant` it arrived; in between the clock freewheels. Small errors are
 //!   slewed out so BLE jitter does not make the timecode jump.
-//! - [`spawn`]: a thread that finds the BLUE, connects, identifies itself
-//!   with [`PAIR_ID`], reads the config, subscribes and forwards
-//!   notifications, and reconnects after a drop.
+//! - [`spawn`]: a thread that finds the BLUE, pairs, subscribes and
+//!   forwards the timecode state read at each notification, and reconnects
+//!   after a drop.
 //!
-//! Pairing: the BLUE drops a connection within seconds unless the client
-//! writes its 4-byte ID to [`CCID`]. A new ID shows up in the BLUE's search
-//! (Bluetooth menu) once; choose it there and the BLUE keeps it as a known
-//! device.
+//! The protocol was captured from a client that stays in sync with the
+//! BLUE (PacketLogger, 2026-12-23; see docs/ULTRASYNC-BLE.md):
+//! - connect: read [`BLUE_ID`]; write the client name to [`CLIENT_NAME`] and
+//!   a 4-byte client ID to [`CLIENT_ID`]; poll [`BLUE_ID`] every 200 ms: it
+//!   reads zero until the BLUE accepts the client, then its ID again. A new
+//!   client shows up once in the BLUE's search (Bluetooth menu); choose it
+//!   there and the BLUE keeps it as a known device.
+//! - then subscribe to the frame count ([`PRIMARY_TC`]); at each
+//!   notification read [`TC_STATE`], write [`ACK`] to [`ACK_CHAR`] and read
+//!   [`BCID`]. The notification's own count is 27 frames behind the H/M/S/F
+//!   in the state, and that H/M/S/F is what runs in sync with the BLUE.
 
 use std::fmt;
 use std::sync::mpsc;
@@ -44,10 +52,24 @@ const LINK_POLL: Duration = Duration::from_secs(2);
 const SCAN_FOR: Duration = Duration::from_secs(15);
 /// Notifications stopping for this long after some arrived is reported.
 const SILENT_AFTER: Duration = Duration::from_secs(3);
-/// The ID this recorder pairs with: shown as "WTRK" on the BLUE.
+/// This recorder's name and ID on the BLUE: shown as "WTRK".
 pub const PAIR_ID: [u8; 4] = *b"WTRK";
-/// Where the client writes its ID (the BLUE's CCID).
-pub const CCID: Uuid = Uuid::from_u128(0xb41d8bd4_a042_4fb4_9509_9bd3036d1ea2);
+/// The client writes its name here.
+pub const CLIENT_NAME: Uuid = Uuid::from_u128(0xb41d8bd4_a042_4fb4_9509_9bd3036d1ea2);
+/// The client writes its 4-byte ID here.
+pub const CLIENT_ID: Uuid = Uuid::from_u128(0x385a8147_e59c_4657_ab1a_c20b4ebb7b95);
+/// The BLUE's own ID; reads zero while it decides on a new client.
+pub const BLUE_ID: Uuid = Uuid::from_u128(0xce8dadf8_b7e0_4d9e_94cd_43f84803b361);
+/// 16 bytes of timecode state, read at each notification.
+pub const TC_STATE: Uuid = Uuid::from_u128(0xe3366e3f_9115_417f_9081_6daeee0788f2);
+/// Written after each state read, as the captured client does; meaning unknown.
+pub const ACK_CHAR: Uuid = Uuid::from_u128(0xe107c6d9_d610_44e1_9cba_17fad3f4b9d7);
+pub const ACK: [u8; 4] = [0x63, 0, 0, 0];
+/// Read after each acknowledgement, as the captured client does; reads zero.
+pub const BCID: Uuid = Uuid::from_u128(0x7c712e15_6378_439f_a706_d8fd0d9c70de);
+/// How often the BLUE ID is polled while pairing, and for how long.
+const ACCEPT_POLL: Duration = Duration::from_millis(200);
+const ACCEPT_FOR: Duration = Duration::from_secs(60);
 /// A frame count wraps here.
 const COUNT_WRAP: f64 = 65_536.0;
 
@@ -69,9 +91,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The UltraSync BLUE: a frame count at 25 fps.
+    /// The UltraSync BLUE: H/M/S/F in bytes 2–5 of its timecode state.
     pub fn ultrasync() -> Self {
-        Self { count: true, ..Self::fields(0, 0, 0, 0) }
+        Self::fields(2, 3, 4, 5)
     }
 
     fn fields(h: usize, m: usize, s: usize, f: usize) -> Self {
@@ -92,6 +114,7 @@ impl Layout {
     /// `[,fps=25|23.976|29.97|…][,df][,lat=ms]`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let (mut h, mut m, mut s, mut f) = (None, None, None, None);
+        let mut latency = None;
         let mut layout = Self {
             count: false,
             h: 0,
@@ -118,14 +141,15 @@ impl Layout {
                 "fps" => layout.rate = parse_rate(value)?,
                 "lat" => {
                     let ms: f64 = value.parse().map_err(|_| format!("lat: expected milliseconds, got \"{value}\""))?;
-                    if !(0.0..1000.0).contains(&ms) {
-                        return Err(format!("lat: {ms} ms is out of range (0–1000)"));
+                    if !(0.0..2000.0).contains(&ms) {
+                        return Err(format!("lat: {ms} ms is out of range (0–2000)"));
                     }
-                    layout.latency = Duration::from_secs_f64(ms / 1000.0);
+                    latency = Some(Duration::from_secs_f64(ms / 1000.0));
                 }
                 _ => return Err(format!("unknown key \"{key}\" (use count, h, m, s, f, bcd, fps, df, lat)")),
             }
         }
+        layout.latency = latency.unwrap_or(Duration::ZERO);
         match (h, m, s, f) {
             _ if layout.count => Ok(layout),
             (Some(h), Some(m), Some(s), Some(f)) => Ok(Self { h, m, s, f, ..layout }),
@@ -435,12 +459,40 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
     peripheral.discover_services().await?;
     out.last_error = None;
     let chars = peripheral.characteristics();
-
-    // Identify at once: the BLUE drops an unknown client within seconds.
-    let Some(ccid) = chars.iter().find(|c| c.uuid == CCID) else {
-        return Err(format!("{name} has no pairing characteristic (wrong device?)").into());
+    let find = |uuid: Uuid| {
+        chars
+            .iter()
+            .find(|c| c.uuid == uuid)
+            .ok_or_else(|| format!("{name} has no characteristic {uuid} (wrong device?)"))
     };
-    peripheral.write(ccid, &PAIR_ID, WriteType::WithResponse).await?;
+    let (blue_id, tc_state, ack, bcid) = (find(BLUE_ID)?, find(TC_STATE)?, find(ACK_CHAR)?, find(BCID)?);
+
+    // Pair at once: the BLUE drops an unknown client within seconds.
+    let id = peripheral.read(blue_id).await?;
+    peripheral.write(find(CLIENT_NAME)?, &PAIR_ID, WriteType::WithResponse).await?;
+    peripheral.write(find(CLIENT_ID)?, &PAIR_ID, WriteType::WithResponse).await?;
+    let start = Instant::now();
+    let mut asked = false;
+    loop {
+        tokio::time::sleep(ACCEPT_POLL).await;
+        let now = peripheral.read(blue_id).await?;
+        if now.iter().any(|&b| b != 0) {
+            if now != id {
+                out.event(
+                    Level::Info,
+                    format!("BLUE ID changed: {} → {}", ble_explore::hex(&id), ble_explore::hex(&now)),
+                );
+            }
+            break;
+        }
+        if start.elapsed() > ACCEPT_FOR {
+            return Err("the BLUE did not accept WTRK".into());
+        }
+        if !asked && start.elapsed() > Duration::from_secs(2) {
+            asked = true;
+            out.event(Level::Warn, "Waiting for the BLUE: choose WTRK in its Bluetooth search");
+        }
+    }
 
     // Then the frame count / config, then subscribe.
     if let Some(c) = chars.iter().find(|c| c.uuid == FRAME_COUNT_CONFIG && c.properties.contains(CharPropFlags::READ)) {
@@ -474,6 +526,7 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
     }
 
     let mut poll = tokio::time::interval(LINK_POLL);
+    let mut empty_reported = false;
     let mut count = 0u64;
     let mut last_packet: Option<Instant> = None;
     let mut silence_reported = false;
@@ -485,7 +538,21 @@ async fn stream(out: &mut Out<'_>, peripheral: &Peripheral, name: &str) -> Res<E
                 count += 1;
                 last_packet = Some(at);
                 silence_reported = false;
-                if !out.send(BleUpdate::Packet { at, data: n.value }) {
+                if n.uuid != PRIMARY_TC {
+                    continue;
+                }
+                // The state belongs to this notification: stamp it with its arrival.
+                let state = peripheral.read(tc_state).await?;
+                peripheral.write(ack, &ACK, WriteType::WithResponse).await?;
+                peripheral.read(bcid).await.ok();
+                if state.iter().all(|&b| b == 0) {
+                    if !empty_reported {
+                        empty_reported = true;
+                        out.event(Level::Warn, format!("BLE timecode state is empty (count {})", ble_explore::hex(&n.value)));
+                    }
+                    continue;
+                }
+                if !out.send(BleUpdate::Packet { at, data: state }) {
                     return Ok(Ended::Closed);
                 }
             }
@@ -577,27 +644,35 @@ mod tests {
         assert!(Layout::parse("h=0,m=1,s=2,f=x").is_err());
         assert!(Layout::parse("h=0,m=1,s=2,f=3,fps=26").is_err());
         assert!(Layout::parse("h=0,m=1,s=2,f=3,speed=1").is_err());
-        assert_eq!(Layout::parse("count").unwrap(), Layout::ultrasync());
+        assert!(Layout::parse("count").unwrap().count);
         assert_eq!(Layout::parse(&Layout::ultrasync().to_string()).unwrap(), Layout::ultrasync());
     }
 
     #[test]
     fn decodes_the_blue_frame_count() {
-        // Captured from the BLUE while its display showed about 00:29:35.
-        let l = Layout::ultrasync();
+        // Captured from the BLUE at about 00:29:35 on its display.
+        let l = Layout::parse("count").unwrap();
         assert_eq!(l.decode(&[0x46, 0xad]).unwrap().to_string(), "00:29:34:08");
         assert!(l.decode(&[0x46]).is_none(), "too short");
     }
 
     #[test]
+    fn decodes_the_blue_timecode_state() {
+        // Captured at notification A4A8 (01:12:28:08 as a count).
+        let state = [0x35, 0x08, 0x01, 0x0c, 0x1d, 0x0a, 0, 0, 0, 0, 0xa4, 0xa8, 0x81, 0x18, 0x02, 0x3c];
+        assert_eq!(Layout::ultrasync().decode(&state).unwrap().to_string(), "01:12:29:10");
+    }
+
+    #[test]
     fn a_frame_count_keeps_counting_past_its_wrap() {
-        let mut clock = BleClock::new(&Layout::ultrasync());
+        let count = Layout::parse("count").unwrap();
+        let mut clock = BleClock::new(&count);
         clock.set_connected(true);
         let t0 = Instant::now();
         // 65535 frames = 00:43:41:10; one second later the count has wrapped.
         clock.jam(t0, ltc::timecode_at(65_535.0, FrameRate::FPS_25, false));
         let t1 = t0 + Duration::from_secs(1);
-        let wrapped = Layout::ultrasync().decode(&24u16.to_le_bytes()).unwrap();
+        let wrapped = count.decode(&24u16.to_le_bytes()).unwrap();
         assert_eq!(clock.jam(t1, wrapped), Jam::Slewed);
         assert_eq!(clock.now(t1).1.unwrap().to_string(), "00:43:42:10");
     }

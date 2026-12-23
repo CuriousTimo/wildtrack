@@ -76,9 +76,9 @@ struct Cli {
     #[arg(long)]
     ble_device: Option<String>,
 
-    /// How a BLE notification carries the timecode [default: count, the
-    /// UltraSync BLUE frame count]: count or h=0,m=1,s=2,f=3[,bcd], then
-    /// [,fps=25][,df][,lat=ms]. Implies --ble.
+    /// Where the timecode sits in a BLE packet [default: h=2,m=3,s=4,f=5,
+    /// the UltraSync BLUE timecode state]: h=..,m=..,s=..,f=..[,bcd] or count,
+    /// then [,fps=25][,df][,lat=ms]. Implies --ble.
     #[arg(long, value_parser = ble_tc::Layout::parse)]
     ble_layout: Option<ble_tc::Layout>,
 
