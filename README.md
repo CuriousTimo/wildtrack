@@ -27,6 +27,10 @@ cargo run -- --demo
 
 This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
 
+## Orange Pi
+
+Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The OS goes on the eMMC; recordings go to microSD or USB.
+
 ## Run live
 
 ```sh

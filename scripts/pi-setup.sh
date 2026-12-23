@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# One-time setup of the Orange Pi for Wildtrack. Run ON THE PI as your normal
+# user (not root); it uses sudo where needed. Safe to run again.
+set -euo pipefail
+
+if [[ $EUID -eq 0 ]]; then
+    echo "Run this as your normal user, not root (it calls sudo itself)." >&2
+    exit 1
+fi
+USER_NAME="$(id -un)"
+
+echo "==> Packages (build tools, ALSA, BlueZ, USB)"
+sudo apt-get update
+sudo apt-get install -y \
+    build-essential pkg-config git curl rsync \
+    libasound2-dev alsa-utils \
+    libdbus-1-dev bluez \
+    libudev-dev usbutils
+
+echo "==> Rust toolchain"
+if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+fi
+# shellcheck disable=SC1091
+source "$HOME/.cargo/env"
+rustup update stable
+
+echo "==> USB access to the DJI receiver (udev rule)"
+sudo tee /etc/udev/rules.d/60-dji-mic.rules >/dev/null <<'RULE'
+# DJI wireless microphone receivers: non-root USB access for Wildtrack
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2ca3", ATTRS{idProduct}=="4011", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+RULE
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+
+echo "==> Real-time audio rights"
+sudo tee /etc/security/limits.d/95-wildtrack-audio.conf >/dev/null <<'LIMITS'
+# Real-time scheduling for Wildtrack's audio thread
+@audio   -  rtprio   95
+@audio   -  memlock  unlimited
+LIMITS
+for group in audio plugdev bluetooth; do
+    if getent group "$group" >/dev/null; then
+        sudo usermod -aG "$group" "$USER_NAME"
+    fi
+done
+
+echo "==> Recording folder"
+sudo mkdir -p /recordings
+sudo chown "$USER_NAME": /recordings
+
+echo
+echo "Done. Log out and back in (or reboot) so the new groups and limits apply."
+echo "Then check:  ulimit -r   (should print 95)   and   groups   (audio, plugdev, bluetooth)"

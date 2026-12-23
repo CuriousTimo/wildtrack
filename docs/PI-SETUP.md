@@ -1,0 +1,72 @@
+# Orange Pi setup and first hardware test
+
+## Storage: what goes where
+
+| Storage | Use | Why |
+|---|---|---|
+| **eMMC (64 GB, on the CM4)** | Operating system + Wildtrack | Soldered flash: faster and far more reliable than an SD card, and it does not wear out or come loose in the field. |
+| **microSD or USB stick** | Recordings (`--rec-dir`, D10) | Swappable media you can take to the Mac, like a field recorder card. |
+
+- **SD over USB stick.** The USB bus also carries the DJI receiver. A stick sticks out, and it can drop off on a bump or when power sags. Use a "high endurance" or "video" class microSD card (V30 or better).
+- **File system:** **exFAT** reads directly on the Mac, in Finder and in DaVinci Resolve. It has no journal, so a power cut can damage the file system. Wildtrack fsyncs periodically to limit the damage. **ext4** survives power cuts better, but the Mac cannot read it without extra software. **Start with exFAT** for the convenience.
+- **To check on the board:** whether the Base Board's microSD slot works next to the eMMC. On some compute-module boards the SD slot is disabled when the module has eMMC. If it is, record to a USB stick or to the eMMC.
+
+## 1. Put the OS on the eMMC
+
+The usual route for RK3566 boards:
+
+1. Flash the image (Orange Pi's Debian 12 Bookworm, or Armbian if it supports the CM4) to a **microSD card** with balenaEtcher or Raspberry Pi Imager.
+2. Boot from the card and log in over SSH. Find the IP address in your router.
+3. Copy the system to the eMMC with the image's installer tool:
+   - **Armbian:** `sudo armbian-install`, then choose "boot from eMMC".
+   - **Orange Pi images:** the Orange Pi CM4 user manual describes this, usually with `dd` of the image onto `/dev/mmcblk0` from the SD-booted system. Check which device is the eMMC with `lsblk` first.
+4. Power off, remove the card and boot from the eMMC.
+
+> I could not read the official Orange Pi manual (the site refused the connection). Check the exact eMMC step in their CM4 manual.
+
+## 2. Set up the Pi for Wildtrack
+
+On the **Mac**, copy the setup script over and run it on the Pi:
+
+```sh
+scp scripts/pi-setup.sh user@pi:
+ssh user@pi ./pi-setup.sh
+```
+
+It installs the build tools, ALSA, BlueZ and Rust, adds the udev rule for the DJI receiver, grants real-time audio rights and creates `/recordings`. **Log out and back in** afterwards. Then check:
+- `ulimit -r` prints 95
+- `groups` includes `audio` and `plugdev`
+
+## 3. Build Wildtrack on the Pi
+
+On the **Mac**:
+
+```sh
+scripts/deploy.sh user@pi
+```
+
+This syncs the source (without `target/` and `.git`) and runs `cargo build --release` on the Pi. The first build takes several minutes. After that the binary is at `~/.local/bin/wildtrack`. Make sure `~/.local/bin` is in your `PATH`.
+
+## 4. Tonight's test plan
+
+Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
+
+| Step | Command | Expect |
+|---|---|---|
+| D1: devices | `arecord -l` and `wildtrack devices` | The DJI receiver and the RK809 card are listed; `wildtrack devices` finds the DJI receiver. |
+| D1: UI | `wildtrack --demo` | The dashboard works over SSH, in a terminal of at least 80×24. |
+| D4: DJI | `wildtrack dji --watch` | Prints `STEREO … switched from mono to stereo` (or is already stereo). Shows TX names and battery. Unplug and replug to see it re-applied. |
+| D3: capture | `wildtrack capture -d <DJI name> -b 128 -s 60` | Tap each mic: TX1 moves ch1, TX2 moves ch2. The run ends `CLEAN`. |
+| D2: LTC chain | `arecord -D plughw:<rk809>,0 -f S16_LE -r 48000 -c 2 -d 20 tc1.wav` then `wildtrack ltc tc1.wav` (try `-c 2`) | LOCK, the TC-1 timecode, the right fps. Peak level roughly −30 to −10 dBFS. |
+| D5: live LTC | `wildtrack capture -d <rk809> --ltc 1` | LTC timecode every second that matches the TC-1 display. |
+| D6: live UI | `wildtrack --audio-device <DJI> --ltc-device <rk809> --ltc-channel 1 --buffer 128` | Meters move, LTC shows LOCK; pulling the TC-1 cable gives FREE. |
+| D3: long run | `wildtrack capture -d <DJI> -b 128 -s 1800` | 30 minutes, `CLEAN`. If not, try `-b 256`. |
+| D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |
+
+Device names for `-d` / `--audio-device` are any part of the name shown by `wildtrack devices`.
+
+## If something fails
+
+- **`no USB permission` for the DJI receiver:** run `pi-setup.sh` again, log out and back in, and replug the receiver.
+- **Drops or gaps in `capture`:** use a bigger buffer (`-b 256`), and check `ulimit -r`. Without RT rights the audio thread runs at normal priority.
+- **LTC not found:** check the channel (`-c 1` or `-c 2`) and the level. On a mic input, LTC from the TC-1 `A-OUT` may need a lower mic gain in `alsamixer`.
