@@ -130,4 +130,4 @@ The BLE row, the RSSI and the LTC−BLE offset come from real data.
 | Display | Parked: SSD1306 OLED vs. 3.5" SPI TFT (ILI9486). |
 | 40-pin header | Pin table comes from a community source. I2C on pins 3/5 is unverified; check the IO voltage jumper R21/R22 (must be 3.3 V). |
 | UltraSync menu | Unknown whether the Bluetooth menu must stay open while streaming; answer in D7. |
-| Backup / remote | The repo is local only; there is no remote yet. |
+| Backup / remote | Private GitHub repo `CuriousTimo/wildtrack` since 2026-12-23. |
