@@ -124,12 +124,12 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ## Milestones
 
-- [ ] **1. Audio + LTC:** verify the TC-1 → mic input chain with ltc-lab. `cpal` capture of the DJI receiver (stereo via the DJI-Mic-Control crates) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
-- [ ] **2. BLE timecode:** capture the BLUE's pairing and payload bytes, then build a `btleplug` client with the handshake, pairing and a freewheeling SMPTE clock.
-- [ ] **3. SSH terminal UI:** `ratatui` dashboard with meters, both timecode sources, device status and an event log. Grows along with milestones 1 and 2.
-- [ ] 4. BWF disk writer with `bext` + `iXML`.
-- [ ] 5. Hardware display + GPIO buttons.
-- [ ] 6. systemd service, auto-reconnect polish, drift correction.
+- [ ] **Phase 1, audio + LTC:** base setup, LTC chain test, capture, DJI control, LTC decoder, TUI on live data (D1–D6).
+- [x] SSH terminal UI with simulated devices (`--demo`).
+- [ ] **Phase 2, BLE timecode:** protocol capture, BLE client, TUI on live data (D7–D9).
+- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction, UltraSync emulation (D10–D15).
+
+Deliverables with acceptance criteria and open decisions: [docs/DELIVERABLES.md](docs/DELIVERABLES.md).
 
 ---
 

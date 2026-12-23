@@ -1,0 +1,110 @@
+# Deliverables
+
+Each deliverable is a concrete, checkable result. **Done when** lists what must be shown before it counts as finished. **Needs** names the hardware or decisions it depends on. Items marked 🧑 need the owner's hands on the hardware.
+
+Status: ⬜ open · 🟨 in progress · ✅ done
+
+---
+
+## Phase 1: Audio in + Deity TC-1 (wired LTC)
+
+### D1. Orange Pi base setup 🧑 ⬜
+Armbian (Debian 12 Bookworm) runs on the CM4 + Base Board, reachable over SSH, with a Rust toolchain or a cross-compile path from the Mac.
+- **Done when:**
+  - `arecord -l` lists the DJI receiver and the RK809 card.
+  - `wildtrack --demo` runs over SSH.
+- **Needs:** the board, a power supply, a network connection.
+
+### D2. LTC signal chain verified 🧑 ⬜
+The TC-1 `A-OUT` goes through the TRRS splitter into the RK809 mic input, and LTC decodes reliably, before any Wildtrack code exists.
+- **Done when:**
+  - ltc-lab (`--features live`) on the Orange Pi shows rolling TC that matches the TC-1 display for at least 10 minutes, without dropouts.
+  - The working mic gain / ALSA mixer settings are written down in the README.
+- **Needs:** D1, the TC-1, the splitter cable.
+
+### D3. Audio capture of both inputs ⬜
+A `cpal` capture of the DJI receiver (2 ch) and the RK809 mic in (LTC), each on the `hw:` device with fixed small buffers. Each runs on its own real-time thread and feeds lock-free ring buffers. No allocation, locking, I/O or logging happens in the callbacks.
+- **Done when:**
+  - A 30-minute run shows zero xruns.
+  - Sample counters for both streams are logged once a second from a non-RT thread.
+- **Needs:** D1.
+
+### D4. DJI receiver control ⬜
+Uses the ShadowBitBasher `protocol` and `device` crates.
+- **Done when:**
+  - On start and on every re-attach, Wildtrack ensures **Stereo** mode: TX1 on Left, TX2 on Right, checked by tapping each mic.
+  - It reads gain, TX battery and link state.
+  - An unplug/replug is detected and recovered without restarting.
+- **Needs:** D1, the DJI receiver + Mic 2 TX + Mic Mini TX.
+
+### D5. LTC decoder tied to samples ⬜
+Uses a chosen LTC crate (`timecode-tools` preferred). It decodes the mic-in stream into SMPTE TC + frame rate and tags each frame with the sample index of its sync word.
+- **Done when:**
+  - A unit test decodes a generated LTC file at 25, 24, 23.976 and 29.97 fps.
+  - On hardware, TC matches the TC-1 and the frame rate is detected correctly.
+  - It reports NOSIG within 1 s of pulling the cable.
+- **Needs:** D2, D3.
+
+### D6. TUI on live data (phase 1) ⬜
+A real `Source` replaces the demo for audio, DJI and LTC: meters come from real peaks/RMS and the LTC row shows real lock state. `--demo` keeps working.
+- **Done when:** over SSH the dashboard shows live meters for both mics plus the LTC input level, LTC timecode and lock, DJI status, and events for attach/detach and LTC loss.
+- **Needs:** D3, D4, D5.
+
+---
+
+## Phase 2: UltraSync BLUE (BLE timecode)
+
+### D7. BLE protocol capture 🧑 ⬜
+Record what the BLUE really does, starting from the [neoguerrero notes](https://neoguerrero.com/build-notes/wireless-timecode).
+- **Done when** `docs/ultrasync-ble.md` contains:
+  - the real advertisement data and GATT table (from an nRF Connect scan)
+  - the CCID → BCID → Accept byte sequences
+  - the timecode payload byte layout, the notification rate and the meaning of the flags
+  - whether the Bluetooth menu must stay open while streaming
+
+  It also lists the captures used (PacketLogger with the BlueSlate app on the Mac, and/or `btmon`).
+- **Needs:** the UltraSync BLUE (+ ONE master), a Mac with BlueSlate, optionally an nRF52840 sniffer.
+- **Side task:** ask the author of the notes whether they will share their spec.
+
+### D8. BLE timecode client ⬜
+A `btleplug` client: connect, read config, read name, pair, subscribe, decode. Each notification is a jam point with an `Instant` anchor; between jams the clock freewheels with a fixed latency offset. It reconnects automatically.
+- **Done when:**
+  - Streaming continues past the 10-packet limit, so pairing works.
+  - BLE TC matches the TC-1/LTC within 1 frame for 30 minutes.
+  - After a forced disconnect it shows FREE and returns to LOCK on reconnect.
+- **Needs:** D7.
+
+### D9. TUI on live data (phase 2) ⬜
+The BLE row, the RSSI and the LTC−BLE offset come from real data.
+- **Done when:**
+  - Both sources are visible side by side.
+  - The master falls back LTC → BLE → freewheel when sources drop.
+  - The offset is measured, not simulated.
+- **Needs:** D6, D8.
+
+---
+
+## Later (not in current focus)
+
+| # | Deliverable | Done when |
+|---|---|---|
+| D10 | BWF writer | `bwavfile` writes a polyphonic BWF/RF64 with `bext` `time_reference` and `iXML`. A take lands on the right timecode in DaVinci Resolve next to Ninja V footage. Periodic fsync; a pulled power plug leaves a playable file. |
+| D11 | Headphone monitoring | DJI → RK809 passthrough with drift-correcting resampling between the two clock domains; latency is measured and noted. |
+| D12 | Hardware display + buttons | The display choice is made. REC/STOP and MARK work through `gpiod` with debouncing. |
+| D13 | systemd service | The board boots into standby in under 10 s; restart on failure. |
+| D14 | Drift correction | A software PLL / `rubato` keeps takes longer than 30 min within 1 frame. |
+| D15 | UltraSync emulation (idea) | A `bluer` peripheral sends TC-1 timecode to an iPhone app as an UltraSync BLUE. Only after D7/D8, and only if the BLUE's side of the handshake turns out to be feasible. |
+
+---
+
+## Open decisions and unknowns
+
+| Topic | Status |
+|---|---|
+| LTC crate | `timecode-tools` (MIT) preferred over `x42ltc` (LGPL, unmaintained); decide in D5. |
+| Own `timecode.rs` | Replace with `vtc` or `timecode-tools` once the LTC crate is chosen. |
+| License wording | `GPL-3.0-or-later` chosen; switch to `GPL-3.0-only` if strict v3 is wanted. |
+| Display | Parked: SSD1306 OLED vs. 3.5" SPI TFT (ILI9486). |
+| 40-pin header | Pin table comes from a community source. I2C on pins 3/5 is unverified; check the IO voltage jumper R21/R22 (must be 3.3 V). |
+| UltraSync menu | Unknown whether the Bluetooth menu must stay open while streaming; answer in D7. |
+| Backup / remote | The repo is local only; there is no remote yet. |
