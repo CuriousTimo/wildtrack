@@ -251,7 +251,10 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
             if d.stereo { "Stereo" } else { "Mono  " },
             Style::new().fg(if d.stereo { Color::Green } else { Color::Yellow }),
         ),
-        Span::raw(format!("  gain {:+} dB", d.gain_db)),
+        Span::raw(match d.gain_db {
+            Some(g) => format!("  gain {g:+} dB"),
+            None => "  gain ?".to_string(),
+        }),
     ])];
     for (i, tx) in d.tx.iter().enumerate() {
         let mut spans = vec![Span::raw(format!("  TX{} {:<13}", i + 1, tx.name))];

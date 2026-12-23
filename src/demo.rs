@@ -80,10 +80,10 @@ impl Demo {
             dji: DjiStatus {
                 connected: true,
                 stereo: true,
-                gain_db: 0,
+                gain_db: Some(0),
                 tx: [
-                    TxStatus { name: "DJI Mic 2", battery_pct: Some(82), link: true },
-                    TxStatus { name: "DJI Mic Mini", battery_pct: Some(64), link: true },
+                    TxStatus { name: "DJI Mic 2".into(), battery_pct: Some(82), link: true },
+                    TxStatus { name: "DJI Mic Mini".into(), battery_pct: Some(64), link: true },
                 ],
             },
             mic_in: MicInStatus { device: "RK809 mic in", sample_rate: SAMPLE_RATE, open: true },

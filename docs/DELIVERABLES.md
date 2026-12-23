@@ -22,20 +22,22 @@ The TC-1 `A-OUT` goes through the TRRS splitter into the RK809 mic input, and LT
   - The working mic gain / ALSA mixer settings are written down in the README.
 - **Needs:** D1, the TC-1, the splitter cable.
 
-### D3. Audio capture of both inputs ⬜
+### D3. Audio capture of both inputs 🟨
 A `cpal` capture of the DJI receiver (2 ch) and the RK809 mic in (LTC), each on the `hw:` device with fixed small buffers. Each runs on its own real-time thread and feeds lock-free ring buffers. No allocation, locking, I/O or logging happens in the callbacks.
 - **Done when:**
   - A 30-minute run shows zero xruns.
   - Sample counters for both streams are logged once a second from a non-RT thread.
 - **Needs:** D1.
+- **Progress:** `src/capture.rs` and `wildtrack capture`. The cpal stream uses the `realtime` feature and a fixed buffer, and feeds an `rtrb` ring buffer. It counts drops, timing gaps and errors with atomics, and reports levels and the measured rate each second. It can decode LTC live with `--ltc`. On the Mac (USB audio, 128-frame buffer) a 3 s run was CLEAN. Still open: the 30-minute runs on the Orange Pi.
 
-### D4. DJI receiver control ⬜
+### D4. DJI receiver control 🟨
 Uses the ShadowBitBasher `protocol` and `device` crates.
 - **Done when:**
   - On start and on every re-attach, Wildtrack ensures **Stereo** mode: TX1 on Left, TX2 on Right, checked by tapping each mic.
   - It reads gain, TX battery and link state.
   - An unplug/replug is detected and recovered without restarting.
 - **Needs:** D1, the DJI receiver + Mic 2 TX + Mic Mini TX.
+- **Progress:** `src/dji.rs` and `wildtrack dji [--watch]` use the DJI-Mic-Control `device` crate, pinned to a commit. Stereo is applied on attach, retried every 3 s while the receiver is still mono, and re-applied after a replug. The logic is unit-tested with a fake bus. Gain can be read but not set (the crate does not support it). Still open: a test with the real receiver.
 
 ### D5. LTC decoder tied to samples 🟨
 Uses a chosen LTC crate (`timecode-tools` preferred). It decodes the mic-in stream into SMPTE TC + frame rate and tags each frame with the sample index of its sync word.

@@ -80,13 +80,14 @@ pub struct TcSource {
 pub struct DjiStatus {
     pub connected: bool,
     pub stereo: bool,
-    pub gain_db: i8,
+    /// Receiver gain in dB, when the receiver reports it.
+    pub gain_db: Option<i8>,
     pub tx: [TxStatus; 2],
 }
 
 #[derive(Clone, Debug)]
 pub struct TxStatus {
-    pub name: &'static str,
+    pub name: String,
     pub battery_pct: Option<u8>,
     pub link: bool,
 }
@@ -191,10 +192,10 @@ mod tests {
             dji: DjiStatus {
                 connected: false,
                 stereo: false,
-                gain_db: 0,
+                gain_db: None,
                 tx: [
-                    TxStatus { name: "", battery_pct: None, link: false },
-                    TxStatus { name: "", battery_pct: None, link: false },
+                    TxStatus { name: String::new(), battery_pct: None, link: false },
+                    TxStatus { name: String::new(), battery_pct: None, link: false },
                 ],
             },
             mic_in: MicInStatus { device: "", sample_rate: 48_000, open: false },

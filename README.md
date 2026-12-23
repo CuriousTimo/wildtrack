@@ -27,6 +27,19 @@ cargo run -- --demo
 
 This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
 
+## Hardware test commands
+
+```sh
+wildtrack devices                       # audio inputs (with supported configs) and DJI receivers
+wildtrack capture -d Receiver -b 128    # capture; levels, real rate, drops/gaps each second
+wildtrack capture -d rk809 --ltc 1      # ...and decode LTC live from channel 1
+wildtrack capture -s 1800 ...           # 30-minute run; exit code 1 if anything was lost
+wildtrack dji                           # put the DJI receiver in Stereo mode, show status
+wildtrack dji --watch                   # keep running; handles unplug/replug
+```
+
+`-d` matches part of the device name. On Linux the DJI receiver needs a udev rule for USB access; `wildtrack dji` prints it when access is denied.
+
 ## Check a TC-1 recording
 
 Record a few seconds from the mic input on the Orange Pi (find the card with `arecord -l`), then decode it:
@@ -77,7 +90,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - On Linux, **ALSA is the lowest-latency path**: PipeWire, JACK and PulseAudio all run on top of it. Open the `hw:` device directly, not `default` or `plughw`, and leave out PipeWire and JACK.
 - ALSA is rarely the bottleneck. What sets latency:
   - **Buffer size** (period size × periods), the biggest knob. For example, 2 × 64 frames at 48 kHz ≈ 2.7 ms, set with `cpal::BufferSize::Fixed`.
-  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns.
+  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns. Wildtrack enables cpal's `realtime` feature. On Linux the user needs RT rights, e.g. membership of the `audio` group plus `@audio - rtprio 95` in `/etc/security/limits.d/audio.conf`.
   - **USB audio** works in 1 ms packets, and the receiver buffers internally. We do not control either.
   - **The wireless link** from TX to the DJI receiver. This is probably by far the largest delay; the exact figure is unknown.
 - **Recording** does not depend on latency, only on tying every sample exactly to timecode (LTC ↔ sample counter).
@@ -90,6 +103,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
   2. It reads and sets the receiver gain (−12 / −6 / 0 / +6 / +12 dB).
   3. It reports battery, charging state and live input level for each TX, through status pushes.
 - The settings stay on the receiver after unplugging. We still check stereo mode on every attach.
+- The crate reads the receiver's gain but cannot set it. GM350234's tool shows the Mobile Receiver does accept gain writes; adding that is future work (lavdeck, GPL-3.0, may be a code source).
 - **Plan:** use the `protocol` and `device` crates from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`) instead of writing our own `rusb` code. Its `PROTOCOL.md` is the reference.
 
 ### 2. Deity TC-1 LTC (wired)
