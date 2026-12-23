@@ -106,7 +106,7 @@ The BLE row, the RSSI and the LTC−BLE offset come from real data.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| D10 | BWF writer | `bwavfile` writes a polyphonic BWF/RF64 with `bext` `time_reference` and `iXML`. A take lands on the right timecode in DaVinci Resolve next to Ninja V footage. Periodic fsync; a pulled power plug leaves a playable file. |
+| D10 🟨 | BWF writer | **Built:** `src/recorder.rs` and `r` in the live UI (`--rec-dir`). It writes 24-bit BWF/RF64 to `<rec_dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, with `bext` `time_reference` from LTC (or the system clock, with a warning) and `iXML` with rate, flag and track names (TX names). It fsyncs every second, and a lost input ends the take. A real 2 s take on the Mac was verified. Still open: the Resolve test, and marks are not written into the file yet. **Done when:** `bwavfile` writes a polyphonic BWF/RF64 with `bext` `time_reference` and `iXML`. A take lands on the right timecode in DaVinci Resolve next to Ninja V footage. Periodic fsync; a pulled power plug leaves a playable file. |
 | D11 | Headphone monitoring | DJI → RK809 passthrough with drift-correcting resampling between the two clock domains; latency is measured and noted. |
 | D12 | Hardware display + buttons | The display choice is made. REC/STOP and MARK work through `gpiod` with debouncing. |
 | D13 | systemd service | The board boots into standby in under 10 s; restart on failure. |

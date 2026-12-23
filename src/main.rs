@@ -7,6 +7,7 @@ mod ltc;
 mod live;
 mod ltc_file;
 mod meters;
+mod recorder;
 mod state;
 mod timecode;
 mod tui;
@@ -42,6 +43,10 @@ struct Cli {
     /// Fixed audio buffer size in frames (e.g. 128).
     #[arg(long)]
     buffer: Option<u32>,
+
+    /// Where takes are recorded (a dated folder is created inside).
+    #[arg(long, default_value = "/recordings")]
+    rec_dir: PathBuf,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -150,6 +155,7 @@ fn main() -> ExitCode {
                 },
                 ltc_device: cli.ltc_device,
                 ltc_channel,
+                rec_dir: cli.rec_dir,
             });
             tui::run(&mut live).map(|()| true).map_err(Into::into)
         }

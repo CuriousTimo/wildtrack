@@ -1,0 +1,364 @@
+//! Broadcast WAV recorder.
+//!
+//! Each take is a polyphonic 24-bit BWF (RF64 when it grows past 4 GiB) with
+//! a `bext` chunk (`time_reference` = samples since midnight) and an `iXML`
+//! chunk (frame rate, timecode, track names), which DaVinci Resolve uses to
+//! place the clip on the timeline. A writer thread does the disk I/O and
+//! fsyncs every second; chunk sizes are updated on every write, so a power
+//! cut leaves a playable file up to the last sync.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bwavfile::{Bext, WaveFmt, WaveWriter};
+use chrono::{DateTime, Local};
+
+use crate::timecode::FrameRate;
+
+const BITS: u16 = 24;
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// Blocks queued for the writer before new ones are dropped (~10 s at 25 Hz).
+const QUEUE_BLOCKS: usize = 256;
+
+/// Everything needed to open a take.
+#[derive(Clone, Debug)]
+pub struct TakeInfo {
+    pub take: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Samples since midnight of the first sample.
+    pub time_reference: u64,
+    /// Timecode rate, `None` when the take was stamped from the system clock.
+    pub rate: Option<(FrameRate, bool)>,
+    pub track_names: Vec<String>,
+    pub started: DateTime<Local>,
+}
+
+#[derive(Debug)]
+pub struct TakeSummary {
+    pub path: PathBuf,
+    pub frames: u64,
+}
+
+enum Msg {
+    Samples(Vec<f32>),
+    Stop,
+}
+
+pub struct Recorder {
+    pub path: PathBuf,
+    tx: Option<SyncSender<Msg>>,
+    handle: Option<JoinHandle<io::Result<TakeSummary>>>,
+    /// Samples dropped because the writer could not keep up.
+    pub dropped: u64,
+}
+
+/// `<rec_dir>/<YYYY-MM-DD>/T<take>_<YYYYMMDD>_<HHMMSS>.wav`
+pub fn take_path(rec_dir: &Path, take: u32, at: DateTime<Local>) -> PathBuf {
+    rec_dir
+        .join(at.format("%Y-%m-%d").to_string())
+        .join(format!("T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+}
+
+/// The next take number for today's folder (1 when empty).
+pub fn next_take(rec_dir: &Path, today: DateTime<Local>) -> u32 {
+    let dir = rec_dir.join(today.format("%Y-%m-%d").to_string());
+    let Ok(entries) = fs::read_dir(dir) else { return 1 };
+    entries
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            name.strip_prefix('T')?.get(..3)?.parse::<u32>().ok()
+        })
+        .max()
+        .map_or(1, |n| n + 1)
+}
+
+impl Recorder {
+    /// Creates the file and writes its metadata now, so errors show up at
+    /// REC rather than later; audio then goes through [`Recorder::write`].
+    pub fn start(rec_dir: &Path, info: TakeInfo) -> io::Result<Self> {
+        let path = take_path(rec_dir, info.take, info.started);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = File::create_new(&path)?;
+        let sync_handle = file.try_clone()?;
+
+        let format = if info.channels == 1 {
+            WaveFmt::new_pcm_mono(info.sample_rate, BITS)
+        } else if info.channels == 2 {
+            WaveFmt::new_pcm_stereo(info.sample_rate, BITS)
+        } else {
+            WaveFmt::new_pcm_multichannel(info.sample_rate, BITS, 0)
+        };
+        let mut writer = WaveWriter::new(file, format).map_err(to_io)?;
+        writer.write_broadcast_metadata(&bext(&info)).map_err(to_io)?;
+        writer.write_ixml(ixml(&info).as_bytes()).map_err(to_io)?;
+        let frames_writer = writer.audio_frame_writer().map_err(to_io)?;
+
+        let (tx, rx) = mpsc::sync_channel(QUEUE_BLOCKS);
+        let channels = usize::from(info.channels);
+        let thread_path = path.clone();
+        let handle = std::thread::Builder::new()
+            .name("bwf-writer".into())
+            .spawn(move || write_loop(rx, frames_writer, sync_handle, channels, thread_path))?;
+        Ok(Self { path, tx: Some(tx), handle: Some(handle), dropped: 0 })
+    }
+
+    /// Queues interleaved samples (whole frames). Never blocks; if the
+    /// writer is behind, the block is dropped and counted.
+    pub fn write(&mut self, samples: &[f32]) {
+        let Some(tx) = &self.tx else { return };
+        match tx.try_send(Msg::Samples(samples.to_vec())) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped += samples.len() as u64;
+            }
+        }
+    }
+
+    /// Finishes the take and waits for the writer.
+    pub fn stop(mut self) -> io::Result<TakeSummary> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> io::Result<TakeSummary> {
+        if let Some(tx) = self.tx.take() {
+            // Blocking send: Stop must not be dropped.
+            let _ = tx.send(Msg::Stop);
+        }
+        match self.handle.take() {
+            Some(h) => h.join().map_err(|_| io::Error::other("writer thread panicked"))?,
+            None => Err(io::Error::other("take already finished")),
+        }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            let _ = self.finish();
+        }
+    }
+}
+
+fn write_loop(
+    rx: Receiver<Msg>,
+    mut frames_writer: bwavfile::AudioFrameWriter<File>,
+    sync_handle: File,
+    channels: usize,
+    path: PathBuf,
+) -> io::Result<TakeSummary> {
+    let mut frames = 0u64;
+    let mut last_sync = Instant::now();
+    loop {
+        let msg = rx.recv_timeout(SYNC_EVERY).ok();
+        match msg {
+            Some(Msg::Samples(block)) => {
+                frames_writer.write_frames(&block).map_err(to_io)?;
+                frames += (block.len() / channels) as u64;
+            }
+            Some(Msg::Stop) => break,
+            None => {}
+        }
+        if last_sync.elapsed() >= SYNC_EVERY {
+            sync_handle.sync_data()?;
+            last_sync = Instant::now();
+        }
+    }
+    frames_writer.end().map_err(to_io)?;
+    sync_handle.sync_all()?;
+    Ok(TakeSummary { path, frames })
+}
+
+fn to_io(e: bwavfile::Error) -> io::Error {
+    io::Error::other(format!("{e:?}"))
+}
+
+fn bext(info: &TakeInfo) -> Bext {
+    Bext {
+        description: format!("Wildtrack take {}", info.take),
+        originator: "Wildtrack".into(),
+        originator_reference: format!("WT{}{:03}", info.started.format("%Y%m%d%H%M%S"), info.take),
+        origination_date: info.started.format("%Y-%m-%d").to_string(),
+        origination_time: info.started.format("%H:%M:%S").to_string(),
+        time_reference: info.time_reference,
+        version: 0,
+        umid: None,
+        loudness_value: None,
+        loudness_range: None,
+        max_true_peak_level: None,
+        max_momentary_loudness: None,
+        max_short_term_loudness: None,
+        coding_history: format!("A=PCM,F={},W={BITS},M={},T=Wildtrack\r\n", info.sample_rate, mode(info.channels)),
+    }
+}
+
+fn mode(channels: u16) -> &'static str {
+    match channels {
+        1 => "mono",
+        2 => "stereo",
+        _ => "multitrack",
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn ixml(info: &TakeInfo) -> String {
+    let (rate, flag) = match info.rate {
+        Some((r, drop)) => (format!("{}/{}", r.num, r.den), if drop { "DF" } else { "NDF" }),
+        None => ("25/1".to_string(), "NDF"),
+    };
+    let hi = info.time_reference >> 32;
+    let lo = info.time_reference & 0xFFFF_FFFF;
+    let tracks: String = info
+        .track_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            format!(
+                "<TRACK><CHANNEL_INDEX>{n}</CHANNEL_INDEX><INTERLEAVE_INDEX>{n}</INTERLEAVE_INDEX><NAME>{}</NAME></TRACK>",
+                escape(name),
+                n = i + 1
+            )
+        })
+        .collect();
+    format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            "<BWFXML><IXML_VERSION>1.61</IXML_VERSION>",
+            "<PROJECT>Wildtrack</PROJECT><TAPE>{tape}</TAPE><TAKE>{take}</TAKE>",
+            "<SPEED><MASTER_SPEED>{rate}</MASTER_SPEED><CURRENT_SPEED>{rate}</CURRENT_SPEED>",
+            "<TIMECODE_RATE>{rate}</TIMECODE_RATE><TIMECODE_FLAG>{flag}</TIMECODE_FLAG>",
+            "<FILE_SAMPLE_RATE>{sr}</FILE_SAMPLE_RATE><AUDIO_BIT_DEPTH>{bits}</AUDIO_BIT_DEPTH>",
+            "<DIGITIZER_SAMPLE_RATE>{sr}</DIGITIZER_SAMPLE_RATE><TIMESTAMP_SAMPLE_RATE>{sr}</TIMESTAMP_SAMPLE_RATE>",
+            "<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>{hi}</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>",
+            "<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>{lo}</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO></SPEED>",
+            "<TRACK_LIST><TRACK_COUNT>{count}</TRACK_COUNT>{tracks}</TRACK_LIST></BWFXML>"
+        ),
+        tape = info.started.format("%Y%m%d"),
+        take = info.take,
+        rate = rate,
+        flag = flag,
+        sr = info.sample_rate,
+        bits = BITS,
+        hi = hi,
+        lo = lo,
+        count = info.track_names.len(),
+        tracks = tracks,
+    )
+}
+
+/// `time_reference` for a position in frames since midnight at `rate`.
+pub fn time_reference(frames: f64, rate: FrameRate, sample_rate: u32) -> u64 {
+    (frames * f64::from(sample_rate) * f64::from(rate.den) / f64::from(rate.num)).round() as u64
+}
+
+/// `time_reference` from the system clock (no timecode available).
+pub fn time_reference_from_clock(at: DateTime<Local>, sample_rate: u32) -> u64 {
+    use chrono::Timelike;
+    let t = at.time();
+    let secs = f64::from(t.num_seconds_from_midnight()) + f64::from(t.nanosecond().min(999_999_999)) / 1e9;
+    (secs * f64::from(sample_rate)).round() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bwavfile::WaveReader;
+    use chrono::TimeZone;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wildtrack-rec-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    fn info(take: u32) -> TakeInfo {
+        TakeInfo {
+            take,
+            sample_rate: 48_000,
+            channels: 2,
+            time_reference: time_reference(910_814.0, FrameRate::FPS_25, 48_000),
+            rate: Some((FrameRate::FPS_25, false)),
+            track_names: vec!["DJI Mic 2".into(), "DJI Mic Mini & co".into()],
+            started: Local.with_ymd_and_hms(2026, 12, 23, 10, 7, 12).unwrap(),
+        }
+    }
+
+    #[test]
+    fn names_and_numbers_takes() {
+        let dir = temp_dir("names");
+        let at = info(7).started;
+        assert_eq!(
+            take_path(&dir, 7, at).strip_prefix(&dir).unwrap(),
+            Path::new("2026-12-23/T007_20261223_100712.wav")
+        );
+        assert_eq!(next_take(&dir, at), 1);
+        fs::create_dir_all(dir.join("2026-12-23")).unwrap();
+        fs::write(dir.join("2026-12-23/T004_20261223_090000.wav"), b"").unwrap();
+        fs::write(dir.join("2026-12-23/notes.txt"), b"").unwrap();
+        assert_eq!(next_take(&dir, at), 5);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn writes_a_readable_bwf_with_metadata() {
+        let dir = temp_dir("bwf");
+        let mut rec = Recorder::start(&dir, info(1)).unwrap();
+        // 1 s of a ramp on ch1 and silence on ch2, in 10 ms blocks.
+        let block: Vec<f32> = (0..480).flat_map(|i| [i as f32 / 960.0, 0.0]).collect();
+        for _ in 0..100 {
+            rec.write(&block);
+        }
+        let summary = rec.stop().unwrap();
+        assert_eq!(summary.frames, 48_000);
+
+        let mut r = WaveReader::open(&summary.path).unwrap();
+        r.validate_broadcast_wave().unwrap();
+        assert_eq!(r.frame_length().unwrap(), 48_000);
+        let fmt = r.format().unwrap();
+        assert_eq!((fmt.sample_rate, fmt.channel_count, fmt.bits_per_sample), (48_000, 2, 24));
+        let bext = r.broadcast_extension().unwrap().unwrap();
+        // 10:07:12:14 at 25 fps = 36432.56 s since midnight.
+        assert_eq!(bext.time_reference, 1_748_762_880);
+        assert_eq!(bext.origination_date, "2026-12-23");
+        let mut xml = Vec::new();
+        r.read_ixml(&mut xml).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.contains("<TIMECODE_RATE>25/1</TIMECODE_RATE>"));
+        assert!(xml.contains("<NAME>DJI Mic Mini &amp; co</NAME>"));
+        assert!(xml.contains("<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>1748762880<"));
+
+        let mut frames = r.audio_frame_reader().unwrap();
+        let mut buf = vec![0i32; 4];
+        frames.read_frames(&mut buf).unwrap();
+        assert_eq!(buf[0], 0);
+        assert_eq!(buf[1], 0);
+        assert!(buf[2] > 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_to_overwrite() {
+        let dir = temp_dir("overwrite");
+        let a = Recorder::start(&dir, info(3)).unwrap();
+        a.stop().unwrap();
+        assert!(Recorder::start(&dir, info(3)).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn time_reference_handles_ntsc_rates() {
+        // 01:00:00:00 at 23.976 is 3600 * 1.001 s of real time.
+        let frames = (3600 * 24) as f64;
+        let ntsc = FrameRate { num: 24_000, den: 1001 };
+        assert_eq!(time_reference(frames, ntsc, 48_000), 172_972_800);
+    }
+}

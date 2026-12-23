@@ -60,6 +60,8 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 | D2: LTC chain | `arecord -D plughw:<rk809>,0 -f S16_LE -r 48000 -c 2 -d 20 tc1.wav` then `wildtrack ltc tc1.wav` (try `-c 2`) | LOCK, the TC-1 timecode, the right fps. Peak level roughly −30 to −10 dBFS. |
 | D5: live LTC | `wildtrack capture -d <rk809> --ltc 1` | LTC timecode every second that matches the TC-1 display. |
 | D6: live UI | `wildtrack --audio-device <DJI> --ltc-device <rk809> --ltc-channel 1 --buffer 128` | Meters move, LTC shows LOCK; pulling the TC-1 cable gives FREE. |
+| D10: record | In the live UI press `r`, talk into both mics for ~20 s, press `r` again (add `--rec-dir` for the SD card or stick) | `STOP T001_…wav: N frames` in the events. |
+| D10: Resolve | Copy the take to the Mac, import it into DaVinci Resolve next to Ninja V footage of the same moment, then *Auto Sync Audio → Based on Timecode* | The clip's start TC matches the event log; it lines up with the video. Track names come from the TX names. |
 | D3: long run | `wildtrack capture -d <DJI> -b 128 -s 1800` | 30 minutes, `CLEAN`. If not, try `-b 256`. |
 | D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |
 

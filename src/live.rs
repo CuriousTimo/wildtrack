@@ -5,23 +5,30 @@
 //! DJI USB polling runs on its own thread because bus scans can be slow.
 //! A stream that stops delivering audio is reopened every 2 s.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use chrono::Local;
 
 use crate::capture::{self, Capture, CaptureConfig};
 use crate::dji::{self, DjiControl, DjiEvent};
 use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
+use crate::recorder::{self, Recorder, TakeInfo};
 use crate::state::{
-    BleLink, ChannelMeter, Command, DjiStatus, Level, MicInStatus, Snapshot, Source, TcLock,
-    TcSource, TxStatus,
+    BleLink, ChannelMeter, Command, DjiStatus, Level, MicInStatus, Recording, Snapshot, Source,
+    TcLock, TcSource, TxStatus,
 };
 use crate::timecode::{FrameRate, Timecode};
 
 const STALL_AFTER: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 const DJI_POLL: Duration = Duration::from_millis(500);
+const STORAGE_POLL: Duration = Duration::from_secs(2);
+/// 24-bit samples on disk.
+const BYTES_PER_SAMPLE: u64 = 3;
 
 /// One DJI poll result: events plus the status of every receiver.
 type DjiUpdate = (Vec<DjiEvent>, Vec<(String, dji_device::DeviceStatus)>);
@@ -35,6 +42,8 @@ pub struct LiveConfig {
     pub ltc_device: Option<String>,
     /// One-based LTC channel; `None` disables LTC.
     pub ltc_channel: Option<u8>,
+    /// Where takes are written (`<rec_dir>/<date>/T001_….wav`).
+    pub rec_dir: PathBuf,
 }
 
 pub struct Live {
@@ -46,6 +55,9 @@ pub struct Live {
     ltc: Option<LtcState>,
     dji_rx: mpsc::Receiver<DjiUpdate>,
     last_tick: Instant,
+    rec_dir: PathBuf,
+    recorder: Option<Recorder>,
+    next_storage_poll: Instant,
 }
 
 impl Live {
@@ -78,7 +90,8 @@ impl Live {
             snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
         }
         snap.push_event(Level::Info, "BLE timecode is not implemented yet (D8)");
-        snap.push_event(Level::Info, "Recording is not implemented yet (D10)");
+        snap.rec_dir = cfg.rec_dir.display().to_string();
+        snap.next_take = recorder::next_take(&cfg.rec_dir, Local::now());
 
         Self {
             snap,
@@ -89,6 +102,9 @@ impl Live {
             ltc,
             dji_rx,
             last_tick: Instant::now(),
+            rec_dir: cfg.rec_dir,
+            recorder: None,
+            next_storage_poll: Instant::now(),
         }
     }
 
@@ -96,7 +112,7 @@ impl Live {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
-        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, .. } = self;
+        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, recorder, .. } = self;
 
         // (Re)open streams; reset what depends on their format.
         if let Some((rate, ch)) = audio.service(now, snap) {
@@ -112,8 +128,21 @@ impl Live {
             l.reset(rate, ch, snap);
         }
 
-        // Drain audio into meters (and LTC when it rides on the main input).
+        // The take ends if its input went away (it may come back in another format).
+        if audio.cap.is_none()
+            && let Some(rec) = recorder.take()
+        {
+            snap.recording = None;
+            snap.push_event(Level::Error, "Recording stopped: audio input lost");
+            finish_take(rec, snap);
+            snap.next_take = recorder::next_take(&self.rec_dir, Local::now());
+        }
+
+        // Drain audio into the take, meters (and LTC when it rides on the main input).
         audio.drain(|part, ch| {
+            if let Some(rec) = recorder.as_mut() {
+                rec.write(part);
+            }
             for (i, &s) in part.iter().enumerate() {
                 meters[i % ch].add(s);
             }
@@ -178,6 +207,13 @@ impl Live {
             snap.ltc.rate = rate;
         }
 
+        if now >= self.next_storage_poll {
+            self.next_storage_poll = now + STORAGE_POLL;
+            let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
+            let bytes_per_sec = u64::from(rate) * u64::from(ch) * BYTES_PER_SAMPLE;
+            snap.storage_left_secs = fs4::available_space(&self.rec_dir).ok().map(|b| b / bytes_per_sec);
+        }
+
         let (mic_slot, mic_open) = match ltc_slot.as_ref() {
             Some(s) => (s, s.cap.is_some()),
             None => (&*audio, audio.cap.is_some()),
@@ -190,6 +226,67 @@ impl Live {
     }
 }
 
+impl Live {
+    fn start_take(&mut self) {
+        let Some(cap) = self.audio.cap.as_ref() else {
+            self.snap.push_event(Level::Warn, "REC: no audio input open");
+            return;
+        };
+        let (sample_rate, channels) = (cap.sample_rate, cap.channels);
+        let started = Local::now();
+        let take = recorder::next_take(&self.rec_dir, started);
+
+        // Stamp: LTC (locked or freewheeling), else the system clock.
+        let stamp = self.ltc.as_mut().and_then(|l| l.frames_now(Instant::now()));
+        let (time_reference, rate, tc_text) = match stamp {
+            Some((frames, rate, drop)) => (
+                recorder::time_reference(frames, rate, sample_rate),
+                Some((rate, drop)),
+                format!("{} ({} fps)", ltc::timecode_at(frames, rate, drop), rate.label()),
+            ),
+            None => {
+                self.snap.push_event(Level::Warn, "REC without timecode: stamped from the system clock");
+                (recorder::time_reference_from_clock(started, sample_rate), None, started.format("%H:%M:%S").to_string())
+            }
+        };
+        let dji = &self.snap.dji;
+        let track_names = (0..usize::from(channels))
+            .map(|i| match dji.tx.get(i).filter(|t| dji.connected && t.link) {
+                Some(t) => t.name.clone(),
+                None => format!("CH{}", i + 1),
+            })
+            .collect();
+
+        let info = TakeInfo { take, sample_rate, channels, time_reference, rate, track_names, started };
+        match Recorder::start(&self.rec_dir, info) {
+            Ok(rec) => {
+                self.snap.push_event(
+                    Level::Info,
+                    format!("REC T{take:03} at {tc_text}, time_reference {time_reference} → {}", rec.path.display()),
+                );
+                self.snap.recording = Some(Recording { take, started: Instant::now() });
+                self.recorder = Some(rec);
+            }
+            Err(e) => self.snap.push_event(Level::Error, format!("REC failed: {e}")),
+        }
+    }
+}
+
+/// Closes a take and reports how it went.
+fn finish_take(rec: Recorder, snap: &mut Snapshot) {
+    let dropped = rec.dropped;
+    match rec.stop() {
+        Ok(sum) => {
+            let file = sum.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            snap.push_event(Level::Info, format!("STOP {file}: {} frames", sum.frames));
+        }
+        Err(e) => snap.push_event(Level::Error, format!("STOP failed: {e}")),
+    }
+    if dropped > 0 {
+        snap.push_event(Level::Error, format!("Take lost {dropped} samples (disk too slow)"));
+    }
+}
+
 impl Source for Live {
     fn snapshot(&mut self) -> &Snapshot {
         self.tick();
@@ -198,9 +295,14 @@ impl Source for Live {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::ToggleRecord => {
-                self.snap.push_event(Level::Warn, "REC not available yet: the BWF writer is D10")
-            }
+            Command::ToggleRecord => match self.recorder.take() {
+                Some(rec) => {
+                    self.snap.recording = None;
+                    finish_take(rec, &mut self.snap);
+                    self.snap.next_take = recorder::next_take(&self.rec_dir, Local::now());
+                }
+                None => self.start_take(),
+            },
             Command::Mark => {
                 let at = self.snap.master().and_then(|m| m.timecode).map_or("no timecode".into(), |t| t.to_string());
                 self.snap.push_event(Level::Info, format!("MARK at {at}"));
@@ -385,6 +487,21 @@ impl LtcState {
         }
     }
 
+    /// Current position as (frames since midnight, rate, drop-frame), if any.
+    fn frames_now(&mut self, now: Instant) -> Option<(f64, FrameRate, bool)> {
+        let rate = self.last_frame.map_or(FrameRate::FPS_25, |f| f.rate);
+        let drop = self.last_frame.is_some_and(|f| f.drop_frame);
+        if let Some(input) = self.input.as_ref().filter(|i| i.locked())
+            && let Some(frames) = input.frames_at_sample(input.samples_decoded())
+        {
+            self.anchor = Some((now, frames));
+            return Some((frames, rate, drop));
+        }
+        let (at, frames) = self.anchor?;
+        let fps = f64::from(rate.num) / f64::from(rate.den);
+        Some((frames + now.duration_since(at).as_secs_f64() * fps, rate, drop))
+    }
+
     fn now(&mut self, now: Instant) -> (TcLock, Option<Timecode>, FrameRate) {
         let rate = self.last_frame.map_or(FrameRate::FPS_25, |f| f.rate);
         let drop = self.last_frame.is_some_and(|f| f.drop_frame);
@@ -422,6 +539,43 @@ mod tests {
         let (lock, tc, _) = l.now(t0 + Duration::from_millis(2_040));
         assert_eq!(lock, TcLock::Freewheel);
         assert_eq!(tc.unwrap().to_string(), "10:00:02:01");
+    }
+
+    /// Records a 2 s take from a real input: set WILDTRACK_AUDIO and run
+    /// with `--ignored`. The take goes to the system temp folder.
+    #[test]
+    #[ignore]
+    fn records_a_live_take() {
+        let dir = std::env::temp_dir().join(format!("wildtrack-live-{}", std::process::id()));
+        let mut live = Live::new(LiveConfig {
+            audio: crate::capture::CaptureConfig {
+                device: std::env::var("WILDTRACK_AUDIO").ok(),
+                ..Default::default()
+            },
+            ltc_device: None,
+            ltc_channel: None,
+            rec_dir: dir.clone(),
+        });
+        let run = |live: &mut Live, ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                live.snapshot();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        };
+        run(&mut live, 1000);
+        live.command(Command::ToggleRecord);
+        assert!(live.snapshot().recording.is_some());
+        run(&mut live, 2000);
+        live.command(Command::ToggleRecord);
+        let events: Vec<String> = live.snapshot().events.iter().map(|e| e.text.clone()).collect();
+        for e in &events {
+            println!("{e}");
+        }
+        let stop = events.iter().find(|e| e.starts_with("STOP T001")).expect("no STOP event");
+        let frames: u64 = stop.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!((90_000..=100_000).contains(&frames), "{frames} frames for 2 s");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

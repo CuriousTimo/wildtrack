@@ -34,10 +34,10 @@ Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The
 ## Run live
 
 ```sh
-wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128
+wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128 --rec-dir /media/sd
 ```
 
-This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. BLE (D8) and recording (D10) are not in yet.
+This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. BLE (D8) is not in yet.
 
 ## Hardware test commands
 
