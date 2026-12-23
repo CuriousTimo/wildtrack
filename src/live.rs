@@ -16,7 +16,7 @@ use crate::capture::{self, Capture, CaptureConfig};
 use crate::dji::{self, DjiControl, DjiEvent};
 use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
-use crate::recorder::{self, Recorder, TakeInfo};
+use crate::recorder::{self, Recorder, SampleFormat, TakeInfo};
 use crate::state::{
     BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, Level, MicInStatus, Recording, Snapshot, Source,
     TcLock, TcSource, TxStatus,
@@ -27,8 +27,6 @@ const STALL_AFTER: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 const DJI_POLL: Duration = Duration::from_millis(500);
 const STORAGE_POLL: Duration = Duration::from_secs(2);
-/// 24-bit samples on disk.
-const BYTES_PER_SAMPLE: u64 = 3;
 
 /// One DJI poll result: events plus the status of every receiver.
 type DjiUpdate = (Vec<DjiEvent>, Vec<(String, dji_device::DeviceStatus)>);
@@ -45,6 +43,7 @@ pub struct LiveConfig {
     /// Where takes are written (`<dir>/<date>/T001_….wav`). Every take
     /// goes to all of them at once; one failing does not stop the others.
     pub rec_dirs: Vec<PathBuf>,
+    pub format: SampleFormat,
 }
 
 /// A take being written to one or more destinations.
@@ -65,6 +64,7 @@ pub struct Live {
     dji_rx: mpsc::Receiver<DjiUpdate>,
     last_tick: Instant,
     rec_dirs: Vec<PathBuf>,
+    format: SampleFormat,
     take: Option<Take>,
     /// Remaining recording time per destination; `None` when not writable.
     dest_free: Vec<Option<u64>>,
@@ -98,6 +98,7 @@ impl Live {
             snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
         }
         snap.push_event(Level::Info, "BLE timecode is not implemented yet (D8)");
+        snap.rec_format = cfg.format.label();
         snap.rec_dir = match cfg.rec_dirs.as_slice() {
             [one] => one.display().to_string(),
             dirs => format!("{} destinations", dirs.len()),
@@ -118,6 +119,7 @@ impl Live {
             last_tick: Instant::now(),
             dest_free: vec![None; cfg.rec_dirs.len()],
             rec_dirs: cfg.rec_dirs,
+            format: cfg.format,
             take: None,
             next_storage_poll: Instant::now(),
         }
@@ -251,7 +253,7 @@ impl Live {
         if now >= self.next_storage_poll {
             self.next_storage_poll = now + STORAGE_POLL;
             let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, c.channels));
-            let bytes_per_sec = u64::from(rate) * u64::from(ch) * BYTES_PER_SAMPLE;
+            let bytes_per_sec = u64::from(rate) * u64::from(ch) * self.format.bytes();
             self.dest_free = rec_dirs.iter().map(|d| fs4::available_space(d).ok().map(|b| b / bytes_per_sec)).collect();
         }
         let failed = |i: &usize| take.as_ref().is_some_and(|t| t.failed.contains(i));
@@ -327,7 +329,8 @@ impl Live {
             })
             .collect();
 
-        let info = TakeInfo { take, sample_rate, channels, time_reference, rate, track_names, started };
+        let format = self.format;
+        let info = TakeInfo { take, sample_rate, channels, format, time_reference, rate, track_names, started };
         let mut writers = Vec::new();
         let mut failed = Vec::new();
         for (d, dir) in self.rec_dirs.iter().enumerate() {
@@ -349,7 +352,10 @@ impl Live {
         let (n, total) = (writers.len(), self.rec_dirs.len());
         self.snap.push_event(
             Level::Info,
-            format!("REC T{take:03} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations"),
+            format!(
+                "REC T{take:03} {} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations",
+                format.label()
+            ),
         );
         self.snap.recording = Some(Recording { take, started: Instant::now() });
         self.take = Some(Take { writers, failed });
@@ -422,6 +428,7 @@ fn empty_snapshot() -> Snapshot {
         next_take: 1,
         storage_left_secs: None,
         rec_dir: String::new(),
+        rec_format: "24-bit",
         channels: Vec::new(),
         ltc: tc("LTC", "Deity TC-1"),
         ble: tc("BLE", "UltraSync BLUE"),
@@ -648,6 +655,7 @@ mod tests {
             ltc_device: None,
             ltc_channel: None,
             rec_dirs: vec![dir.join("a"), dir.join("b")],
+            format: SampleFormat::Float32,
         });
         let run = |live: &mut Live, ms: u64| {
             let end = Instant::now() + Duration::from_millis(ms);

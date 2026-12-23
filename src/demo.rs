@@ -52,6 +52,7 @@ impl Demo {
             next_take: 1,
             storage_left_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
             rec_dir: "/recordings".into(),
+            rec_format: "24-bit",
             channels: ["CH1 DJI Mic 2", "CH2 DJI Mic Mini", "LTC in (RK809)"]
                 .into_iter()
                 .map(|name| ChannelMeter {

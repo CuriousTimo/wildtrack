@@ -37,7 +37,7 @@ Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The
 wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128 --rec-dir /media/sd
 ```
 
-This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. BLE (D8) is not in yet.
+This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. BLE (D8) is not in yet.
 
 **Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time.
 
@@ -149,6 +149,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 ### 4. File format
 - Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
+- Sample format (`--format`): **`int24`** (default) or **`float32`**. Float keeps peaks above 0 dBFS, but only when the input itself delivers float, as 32-bit float mics and receivers do. The DJI receiver and the RK809 deliver 24-bit integer, so for them float only makes files a third larger. In `int24`, overs are clipped to full scale (never wrapped). The header shows the active format.
 - `bext`: `time_reference` (samples since midnight at 48 kHz), `origination_date`/`origination_time`.
 - `iXML`: frame rate, track names, project/tape metadata.
 - Flush and fsync periodically, so a power loss never corrupts a recording.

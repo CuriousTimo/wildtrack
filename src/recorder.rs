@@ -1,6 +1,7 @@
 //! Broadcast WAV recorder.
 //!
-//! Each take is a polyphonic 24-bit BWF (RF64 when it grows past 4 GiB) with
+//! Each take is a polyphonic BWF, 24-bit integer or 32-bit float (RF64 when
+//! it grows past 4 GiB), with
 //! a `bext` chunk (`time_reference` = samples since midnight) and an `iXML`
 //! chunk (frame rate, timecode, track names), which DaVinci Resolve uses to
 //! place the clip on the timeline. A writer thread does the disk I/O and
@@ -14,12 +15,46 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bwavfile::{Bext, WaveFmt, WaveWriter};
+use bwavfile::{Bext, WAVE_TAG_FLOAT, WAVE_UUID_FLOAT, WaveFmt, WaveWriter};
 use chrono::{DateTime, Local};
 
 use crate::timecode::FrameRate;
 
-const BITS: u16 = 24;
+/// The largest sample that fits in 24 bits (+1.0 does not).
+const INT24_MAX: f32 = 8_388_607.0 / 8_388_608.0;
+
+/// Sample format on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SampleFormat {
+    /// 24-bit integer PCM: what most interfaces deliver. Peaks above 0 dBFS
+    /// are clipped.
+    #[default]
+    Int24,
+    /// 32-bit IEEE float PCM: keeps peaks above 0 dBFS from inputs that
+    /// deliver float (32-bit float mics and receivers).
+    Float32,
+}
+
+impl SampleFormat {
+    pub fn bits(self) -> u16 {
+        match self {
+            Self::Int24 => 24,
+            Self::Float32 => 32,
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        u64::from(self.bits() / 8)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Int24 => "24-bit",
+            Self::Float32 => "32-bit float",
+        }
+    }
+}
+
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// Blocks queued for the writer before new ones are dropped (~10 s at 25 Hz).
 const QUEUE_BLOCKS: usize = 256;
@@ -30,6 +65,7 @@ pub struct TakeInfo {
     pub take: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    pub format: SampleFormat,
     /// Samples since midnight of the first sample.
     pub time_reference: u64,
     /// Timecode rate, `None` when the take was stamped from the system clock.
@@ -94,14 +130,7 @@ impl Recorder {
         let file = File::create_new(&path)?;
         let sync_handle = file.try_clone()?;
 
-        let format = if info.channels == 1 {
-            WaveFmt::new_pcm_mono(info.sample_rate, BITS)
-        } else if info.channels == 2 {
-            WaveFmt::new_pcm_stereo(info.sample_rate, BITS)
-        } else {
-            WaveFmt::new_pcm_multichannel(info.sample_rate, BITS, 0)
-        };
-        let mut writer = WaveWriter::new(file, format).map_err(to_io)?;
+        let mut writer = WaveWriter::new(file, wave_fmt(&info)).map_err(to_io)?;
         writer.write_broadcast_metadata(&bext(&info)).map_err(to_io)?;
         writer.write_ixml(ixml(&info).as_bytes()).map_err(to_io)?;
         let frames_writer = writer.audio_frame_writer().map_err(to_io)?;
@@ -111,7 +140,7 @@ impl Recorder {
         let thread_path = path.clone();
         let handle = std::thread::Builder::new()
             .name("bwf-writer".into())
-            .spawn(move || write_loop(rx, frames_writer, sync_handle, channels, thread_path))?;
+            .spawn(move || write_loop(rx, frames_writer, sync_handle, channels, info.format, thread_path))?;
         Ok(Self { path, tx: Some(tx), handle: Some(handle), dropped: 0 })
     }
 
@@ -172,6 +201,7 @@ fn write_loop(
     mut frames_writer: bwavfile::AudioFrameWriter<File>,
     sync_handle: File,
     channels: usize,
+    format: SampleFormat,
     path: PathBuf,
 ) -> io::Result<TakeSummary> {
     let mut frames = 0u64;
@@ -179,7 +209,12 @@ fn write_loop(
     loop {
         let msg = rx.recv_timeout(SYNC_EVERY).ok();
         match msg {
-            Some(Msg::Samples(block)) => {
+            Some(Msg::Samples(mut block)) => {
+                if format == SampleFormat::Int24 {
+                    // Clip rather than wrap around: float input can exceed full
+                    // scale, and even +1.0 is one step past the largest 24-bit value.
+                    block.iter_mut().for_each(|s| *s = s.clamp(-1.0, INT24_MAX));
+                }
                 frames_writer.write_frames(&block).map_err(to_io)?;
                 frames += (block.len() / channels) as u64;
             }
@@ -194,6 +229,24 @@ fn write_loop(
     frames_writer.end().map_err(to_io)?;
     sync_handle.sync_all()?;
     Ok(TakeSummary { path, frames })
+}
+
+/// The `fmt` chunk: integer PCM from bwavfile, or the same layout retagged
+/// as IEEE float (plain tag for mono/stereo, extensible GUID above that).
+fn wave_fmt(info: &TakeInfo) -> WaveFmt {
+    let bits = info.format.bits();
+    let mut fmt = match info.channels {
+        1 => WaveFmt::new_pcm_mono(info.sample_rate, bits),
+        2 => WaveFmt::new_pcm_stereo(info.sample_rate, bits),
+        n => WaveFmt::new_pcm_multichannel(info.sample_rate, bits, ((1u64 << n.min(32)) - 1) as u32),
+    };
+    if info.format == SampleFormat::Float32 {
+        match fmt.extended_format.as_mut() {
+            Some(ext) => ext.type_guid = WAVE_UUID_FLOAT,
+            None => fmt.tag = WAVE_TAG_FLOAT,
+        }
+    }
+    fmt
 }
 
 fn to_io(e: bwavfile::Error) -> io::Error {
@@ -215,7 +268,12 @@ fn bext(info: &TakeInfo) -> Bext {
         max_true_peak_level: None,
         max_momentary_loudness: None,
         max_short_term_loudness: None,
-        coding_history: format!("A=PCM,F={},W={BITS},M={},T=Wildtrack\r\n", info.sample_rate, mode(info.channels)),
+        coding_history: format!(
+            "A=PCM,F={},W={},M={},T=Wildtrack\r\n",
+            info.sample_rate,
+            info.format.bits(),
+            mode(info.channels)
+        ),
     }
 }
 
@@ -268,7 +326,7 @@ fn ixml(info: &TakeInfo) -> String {
         rate = rate,
         flag = flag,
         sr = info.sample_rate,
-        bits = BITS,
+        bits = info.format.bits(),
         hi = hi,
         lo = lo,
         count = info.track_names.len(),
@@ -306,6 +364,7 @@ mod tests {
             take,
             sample_rate: 48_000,
             channels: 2,
+            format: SampleFormat::Int24,
             time_reference: time_reference(910_814.0, FrameRate::FPS_25, 48_000),
             rate: Some((FrameRate::FPS_25, false)),
             track_names: vec!["DJI Mic 2".into(), "DJI Mic Mini & co".into()],
@@ -364,6 +423,45 @@ mod tests {
         assert_eq!(buf[1], 0);
         assert!(buf[2] > 0);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn float_keeps_overs_and_int_clips_them() {
+        for (format, channels) in [(SampleFormat::Float32, 2), (SampleFormat::Float32, 4), (SampleFormat::Int24, 4)] {
+            let dir = temp_dir(&format!("{format:?}-{channels}"));
+            let take = TakeInfo { format, channels, track_names: vec!["x".into(); channels.into()], ..info(1) };
+            let mut rec = Recorder::start(&dir, take).unwrap();
+            // A +6 dBFS peak, a quiet sample, and their negatives.
+            let frame: Vec<f32> =
+                [2.0, 0.25, -2.0, -0.25].iter().cycle().take(usize::from(channels)).copied().collect();
+            for _ in 0..100 {
+                rec.write(&frame);
+            }
+            let path = rec.stop().unwrap().path;
+
+            let mut r = WaveReader::open(&path).unwrap();
+            r.validate_broadcast_wave().unwrap();
+            let fmt = r.format().unwrap();
+            assert_eq!((fmt.bits_per_sample, fmt.channel_count), (format.bits(), channels));
+            let mut frames = r.audio_frame_reader().unwrap();
+            match format {
+                SampleFormat::Float32 => {
+                    assert_eq!(fmt.common_format(), bwavfile::CommonFormat::IeeeFloatPCM);
+                    let mut buf = vec![0f32; usize::from(channels)];
+                    frames.read_frames(&mut buf).unwrap();
+                    assert_eq!(buf, frame);
+                }
+                SampleFormat::Int24 => {
+                    assert_eq!(fmt.common_format(), bwavfile::CommonFormat::IntegerPCM);
+                    let mut buf = vec![0i32; usize::from(channels)];
+                    frames.read_frames(&mut buf).unwrap();
+                    // The reader scales to 32 bits: full scale, not wrapped to negative.
+                    assert_eq!(buf[0] >> 8, 8_388_607, "+2.0 clipped to full scale");
+                    assert_eq!(buf[2] >> 8, -8_388_608, "-2.0 clipped to full scale");
+                }
+            }
+            fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

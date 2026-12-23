@@ -105,8 +105,8 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
     }
     let left_width: usize = left.iter().map(|sp| sp.width()).sum();
     let storage = match s.storage_left_secs {
-        Some(secs) => format!("{} left on {}", storage(secs), s.rec_dir),
-        None => format!("{} not writable", s.rec_dir),
+        Some(secs) => format!("{} · {} left on {}", s.rec_format, storage(secs), s.rec_dir),
+        None => format!("{} · {} not writable", s.rec_format, s.rec_dir),
     };
     let right = format!("{storage}   {} ", chrono::Local::now().format("%H:%M:%S"));
     f.render_widget(Paragraph::new(Line::from(left)), area);
@@ -503,6 +503,7 @@ mod tests {
             ltc_device: None,
             ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
             rec_dirs: vec![std::env::temp_dir()],
+            format: Default::default(),
         });
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

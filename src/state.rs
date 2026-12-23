@@ -20,6 +20,8 @@ pub struct Snapshot {
     /// Remaining recording time on the target storage, when known.
     pub storage_left_secs: Option<u64>,
     pub rec_dir: String,
+    /// File format of takes, e.g. "24-bit".
+    pub rec_format: &'static str,
     pub channels: Vec<ChannelMeter>,
     pub ltc: TcSource,
     pub ble: TcSource,
@@ -192,6 +194,7 @@ mod tests {
             next_take: 1,
             storage_left_secs: None,
             rec_dir: String::new(),
+            rec_format: "24-bit",
             channels: vec![],
             ltc,
             ble,

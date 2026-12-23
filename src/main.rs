@@ -49,6 +49,11 @@ struct Cli {
     #[arg(long = "rec-dir", default_value = "/recordings")]
     rec_dirs: Vec<PathBuf>,
 
+    /// Sample format of the recorded files. Use float32 with inputs that
+    /// deliver 32-bit float; with 24-bit inputs it only makes files larger.
+    #[arg(long, value_enum, default_value_t)]
+    format: recorder::SampleFormat,
+
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -153,6 +158,7 @@ fn main() -> ExitCode {
                 ltc_device: cli.ltc_device,
                 ltc_channel,
                 rec_dirs: cli.rec_dirs,
+                format: cli.format,
             });
             tui::run(&mut live).map(|()| true).map_err(Into::into)
         }
