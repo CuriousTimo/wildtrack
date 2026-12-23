@@ -60,6 +60,16 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - On a laptop, LTC from the TC-1 needs an audio input. A small USB audio interface is more reliable than a laptop headset jack.
 - Every front end reads the same status snapshot, so a desktop GUI could later sit next to the TUI.
 
+### Latency
+- On Linux, **ALSA is the lowest-latency path**: PipeWire, JACK and PulseAudio all run on top of it. Open the `hw:` device directly, not `default` or `plughw`, and leave out PipeWire and JACK.
+- ALSA is rarely the bottleneck. What sets latency:
+  - **Buffer size** (period size × periods), the biggest knob. For example, 2 × 64 frames at 48 kHz ≈ 2.7 ms, set with `cpal::BufferSize::Fixed`.
+  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns.
+  - **USB audio** works in 1 ms packets, and the receiver buffers internally. We do not control either.
+  - **The wireless link** from TX to the DJI receiver. This is probably by far the largest delay; the exact figure is unknown.
+- **Recording** does not depend on latency, only on tying every sample exactly to timecode (LTC ↔ sample counter).
+- **Headphone monitoring** is where latency matters. The DJI receiver (USB) and the RK809 output run on **separate clocks**, so the passthrough needs a small buffer with drift-correcting resampling. That adds a few ms.
+
 ### 1. DJI USB-C Mobile Receiver (`2ca3:4011`)
 - Shows up as a 2-channel 48 kHz USB Audio Class capture device. The audio is on interface MI_01; the vendor control interface is MI_06.
 - Out of the box the screenless receiver sends a mono mix. The control protocol is already reverse-engineered:
