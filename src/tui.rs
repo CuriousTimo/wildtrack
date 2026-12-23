@@ -113,12 +113,11 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
         left.push(Span::styled(" DEMO ", Style::new().fg(Color::Black).bg(Color::Yellow)));
     }
     let left_width: usize = left.iter().map(|sp| sp.width()).sum();
-    let right = format!(
-        "{} left on {}   {} ",
-        storage(s.storage_left_secs),
-        s.rec_dir,
-        chrono::Local::now().format("%H:%M:%S")
-    );
+    let storage = match s.storage_left_secs {
+        Some(secs) => format!("{} left on {}", storage(secs), s.rec_dir),
+        None => format!("{} (not recording yet)", s.rec_dir),
+    };
+    let right = format!("{storage}   {} ", chrono::Local::now().format("%H:%M:%S"));
     f.render_widget(Paragraph::new(Line::from(left)), area);
     // Skip the right half on narrow terminals rather than overwrite the state.
     if left_width + right.len() < area.width as usize {
@@ -483,6 +482,35 @@ mod tests {
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..h {
+            let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            println!("{row}");
+        }
+    }
+
+    /// Like `print_demo_screen`, but with real devices: set WILDTRACK_AUDIO
+    /// (and optionally WILDTRACK_LTC_CHANNEL) and run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn print_live_screen() {
+        use crate::capture::CaptureConfig;
+        use crate::live::{Live, LiveConfig};
+        let mut live = Live::new(LiveConfig {
+            audio: CaptureConfig {
+                device: std::env::var("WILDTRACK_AUDIO").ok(),
+                buffer_frames: Some(128),
+                ..Default::default()
+            },
+            ltc_device: None,
+            ltc_channel: std::env::var("WILDTRACK_LTC_CHANNEL").ok().and_then(|c| c.parse().ok()),
+        });
+        let (w, h) = (100, 30);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for _ in 0..75 {
+            term.draw(|f| draw(f, live.snapshot())).unwrap();
+            std::thread::sleep(FRAME_TIME);
+        }
         let buf = term.backend().buffer();
         for y in 0..h {
             let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();

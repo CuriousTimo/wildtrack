@@ -104,9 +104,13 @@ impl LtcInput {
         Ok(out)
     }
 
-    #[allow(dead_code)] // for the live TUI (D6)
     pub fn locked(&self) -> bool {
         self.rx.locked()
+    }
+
+    /// Samples per channel fed so far: the current position of the stream.
+    pub fn samples_decoded(&self) -> u64 {
+        self.samples_in
     }
 
     /// Recent peak level of the LTC channel in dBFS.
@@ -139,6 +143,15 @@ impl LtcInput {
             end_sample,
         })
     }
+}
+
+/// Label for a position in frames since midnight (fractional part dropped),
+/// honouring drop-frame numbering.
+pub fn timecode_at(frames: f64, rate: FrameRate, drop_frame: bool) -> Timecode {
+    let fps = rate.nominal();
+    let day = timecode_tools::label::frames_per_day(fps, drop_frame);
+    let index = (frames.floor() as i64).rem_euclid(day);
+    to_timecode(Label::from_index(index, fps, drop_frame))
 }
 
 fn to_timecode(l: Label) -> Timecode {

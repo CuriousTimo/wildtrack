@@ -27,6 +27,14 @@ cargo run -- --demo
 
 This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
 
+## Run live
+
+```sh
+wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128
+```
+
+This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. BLE (D8) and recording (D10) are not in yet.
+
 ## Hardware test commands
 
 ```sh

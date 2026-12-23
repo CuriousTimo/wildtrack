@@ -50,7 +50,7 @@ impl Demo {
         let mut snap = Snapshot {
             recording: None,
             next_take: 1,
-            storage_left_secs: FREE_BYTES_AT_START / BYTES_PER_SEC,
+            storage_left_secs: Some(FREE_BYTES_AT_START / BYTES_PER_SEC),
             rec_dir: "/recordings".into(),
             channels: ["CH1 DJI Mic 2", "CH2 DJI Mic Mini", "LTC in (RK809)"]
                 .into_iter()
@@ -86,7 +86,7 @@ impl Demo {
                     TxStatus { name: "DJI Mic Mini".into(), battery_pct: Some(64), link: true },
                 ],
             },
-            mic_in: MicInStatus { device: "RK809 mic in", sample_rate: SAMPLE_RATE, open: true },
+            mic_in: MicInStatus { device: "RK809 mic in".into(), sample_rate: SAMPLE_RATE, open: true },
             ble_link: BleLink { connected: true, rssi_dbm: Some(-61) },
             events: VecDeque::new(),
             demo: true,
@@ -221,7 +221,7 @@ impl Demo {
             self.bytes_written += (BYTES_PER_SEC as f32 * dt) as u64;
         }
         let free = FREE_BYTES_AT_START.saturating_sub(self.bytes_written);
-        self.snap.storage_left_secs = free / BYTES_PER_SEC;
+        self.snap.storage_left_secs = Some(free / BYTES_PER_SEC);
     }
 
     fn toggle_record(&mut self) {

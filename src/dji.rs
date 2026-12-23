@@ -131,7 +131,7 @@ pub fn to_ui(status: &DeviceStatus) -> DjiStatus {
             battery_pct: t.battery.map(battery_pct),
             link: true,
         },
-        None => TxStatus { name: format!("TX{}", i + 1), battery_pct: None, link: false },
+        None => TxStatus { name: String::new(), battery_pct: None, link: false },
     });
     DjiStatus {
         connected: status.connected,
@@ -272,7 +272,7 @@ mod tests {
         assert!(ui.connected && ui.stereo);
         assert_eq!(ui.gain_db, Some(-6));
         assert_eq!((ui.tx[0].name.as_str(), ui.tx[0].battery_pct, ui.tx[0].link), ("DJI Mic 2", Some(100), true));
-        assert_eq!((ui.tx[1].name.as_str(), ui.tx[1].link), ("TX2", false));
+        assert_eq!((ui.tx[1].name.as_str(), ui.tx[1].link), ("", false));
     }
 
     #[test]

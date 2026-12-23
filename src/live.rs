@@ -1,0 +1,434 @@
+//! Live source: real devices behind the TUI.
+//!
+//! The UI tick drains the capture ring buffers (lock-free, so the audio
+//! thread is never blocked), updates meters and feeds the LTC decoder.
+//! DJI USB polling runs on its own thread because bus scans can be slow.
+//! A stream that stops delivering audio is reopened every 2 s.
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::capture::{self, Capture, CaptureConfig};
+use crate::dji::{self, DjiControl, DjiEvent};
+use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
+use crate::meters::{Meter, Reading};
+use crate::state::{
+    BleLink, ChannelMeter, Command, DjiStatus, Level, MicInStatus, Snapshot, Source, TcLock,
+    TcSource, TxStatus,
+};
+use crate::timecode::{FrameRate, Timecode};
+
+const STALL_AFTER: Duration = Duration::from_secs(1);
+const RETRY_EVERY: Duration = Duration::from_secs(2);
+const DJI_POLL: Duration = Duration::from_millis(500);
+
+/// One DJI poll result: events plus the status of every receiver.
+type DjiUpdate = (Vec<DjiEvent>, Vec<(String, dji_device::DeviceStatus)>);
+
+#[derive(Clone, Debug)]
+pub struct LiveConfig {
+    /// Main audio input (the DJI receiver).
+    pub audio: CaptureConfig,
+    /// Separate input carrying LTC (the RK809 mic in); `None` to take LTC
+    /// from `ltc_channel` of the main input.
+    pub ltc_device: Option<String>,
+    /// One-based LTC channel; `None` disables LTC.
+    pub ltc_channel: Option<u8>,
+}
+
+pub struct Live {
+    snap: Snapshot,
+    audio: Slot,
+    ltc_slot: Option<Slot>,
+    meters: Vec<Meter>,
+    ltc_meter: Meter,
+    ltc: Option<LtcState>,
+    dji_rx: mpsc::Receiver<DjiUpdate>,
+    last_tick: Instant,
+}
+
+impl Live {
+    pub fn new(cfg: LiveConfig) -> Self {
+        let ltc_slot = cfg.ltc_device.as_ref().map(|dev| {
+            Slot::new(
+                "LTC input",
+                CaptureConfig { device: Some(dev.clone()), channels: None, ..cfg.audio.clone() },
+            )
+        });
+        let ltc = cfg.ltc_channel.map(|channel| LtcState::new(channel, cfg.ltc_device.is_none()));
+
+        let (tx, dji_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("dji".into())
+            .spawn(move || {
+                let mut ctl = DjiControl::usb();
+                loop {
+                    if tx.send(ctl.poll(Instant::now())).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(DJI_POLL);
+                }
+            })
+            .expect("spawn dji thread");
+
+        let mut snap = empty_snapshot();
+        snap.push_event(Level::Info, "Live mode");
+        if ltc.is_none() {
+            snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
+        }
+        snap.push_event(Level::Info, "BLE timecode is not implemented yet (D8)");
+        snap.push_event(Level::Info, "Recording is not implemented yet (D10)");
+
+        Self {
+            snap,
+            audio: Slot::new("Audio input", cfg.audio),
+            ltc_slot,
+            meters: (0..2).map(|_| Meter::default()).collect(),
+            ltc_meter: Meter::default(),
+            ltc,
+            dji_rx,
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
+        let Self { snap, audio, ltc_slot, meters, ltc_meter, ltc, dji_rx, .. } = self;
+
+        // (Re)open streams; reset what depends on their format.
+        if let Some((rate, ch)) = audio.service(now, snap) {
+            *meters = (0..ch).map(|_| Meter::default()).collect();
+            if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
+                l.reset(rate, ch, snap);
+            }
+        }
+        if let Some(slot) = ltc_slot.as_mut()
+            && let Some((rate, ch)) = slot.service(now, snap)
+            && let Some(l) = ltc.as_mut()
+        {
+            l.reset(rate, ch, snap);
+        }
+
+        // Drain audio into meters (and LTC when it rides on the main input).
+        audio.drain(|part, ch| {
+            for (i, &s) in part.iter().enumerate() {
+                meters[i % ch].add(s);
+            }
+            if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
+                l.feed(part, snap);
+            }
+        });
+        if let Some(slot) = ltc_slot.as_mut() {
+            slot.drain(|part, ch| {
+                if let Some(l) = ltc.as_mut() {
+                    let pick = usize::from(l.channel) - 1;
+                    part.iter().skip(pick).step_by(ch).for_each(|&s| ltc_meter.add(s));
+                    l.feed(part, snap);
+                }
+            });
+        }
+
+        // DJI updates from the poller thread; keep the latest status.
+        let mut dji_status = None;
+        while let Ok((events, statuses)) = dji_rx.try_recv() {
+            for e in events {
+                let (level, text) = match e {
+                    DjiEvent::Attached(id) => (Level::Info, format!("DJI receiver attached ({id})")),
+                    DjiEvent::Detached(id) => (Level::Error, format!("DJI receiver detached ({id})")),
+                    DjiEvent::StereoApplied(_) => (Level::Info, "DJI receiver switched to Stereo".into()),
+                    DjiEvent::StereoFailed { error, .. } => (Level::Error, format!("DJI Stereo failed: {error}")),
+                    DjiEvent::PermissionDenied => {
+                        (Level::Error, "DJI receiver: no USB permission (run `wildtrack dji` for the udev rule)".into())
+                    }
+                };
+                snap.push_event(level, text);
+            }
+            dji_status = Some(statuses.first().map(|(_, s)| dji::to_ui(s)).unwrap_or_else(disconnected_dji));
+        }
+        if let Some(d) = dji_status {
+            snap.dji = d;
+        }
+
+        // Meter rows: one per audio channel, plus the LTC input if separate.
+        let readings: Vec<Reading> = meters.iter_mut().map(|m| m.finish(dt)).collect();
+        snap.channels = readings
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let tx = snap.dji.tx.get(i).filter(|t| snap.dji.connected && t.link);
+                let name = match tx {
+                    Some(t) => format!("CH{} {}", i + 1, t.name),
+                    None => format!("CH{}", i + 1),
+                };
+                row(name, r)
+            })
+            .collect();
+        if ltc_slot.is_some() {
+            snap.channels.push(row("LTC in".into(), ltc_meter.finish(dt)));
+        }
+
+        // Timecode sources.
+        if let Some(l) = ltc.as_mut() {
+            let (lock, timecode, rate) = l.now(now);
+            snap.ltc.lock = lock;
+            snap.ltc.timecode = timecode;
+            snap.ltc.rate = rate;
+        }
+
+        let (mic_slot, mic_open) = match ltc_slot.as_ref() {
+            Some(s) => (s, s.cap.is_some()),
+            None => (&*audio, audio.cap.is_some()),
+        };
+        snap.mic_in = MicInStatus {
+            device: mic_slot.cap.as_ref().map_or_else(|| "not open".into(), |c| c.device_name.clone()),
+            sample_rate: mic_slot.cap.as_ref().map_or(0, |c| c.sample_rate),
+            open: mic_open,
+        };
+    }
+}
+
+impl Source for Live {
+    fn snapshot(&mut self) -> &Snapshot {
+        self.tick();
+        &self.snap
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::ToggleRecord => {
+                self.snap.push_event(Level::Warn, "REC not available yet: the BWF writer is D10")
+            }
+            Command::Mark => {
+                let at = self.snap.master().and_then(|m| m.timecode).map_or("no timecode".into(), |t| t.to_string());
+                self.snap.push_event(Level::Info, format!("MARK at {at}"));
+            }
+            Command::SimulateFault(_) => {}
+        }
+    }
+}
+
+fn row(name: String, r: Reading) -> ChannelMeter {
+    ChannelMeter { name, rms_db: r.rms_db, peak_db: r.peak_db, peak_hold_db: r.peak_hold_db, clipped: r.clipped }
+}
+
+fn disconnected_dji() -> DjiStatus {
+    DjiStatus {
+        connected: false,
+        stereo: false,
+        gain_db: None,
+        tx: std::array::from_fn(|_| TxStatus { name: String::new(), battery_pct: None, link: false }),
+    }
+}
+
+fn empty_snapshot() -> Snapshot {
+    let tc = |name, device| TcSource { name, device, lock: TcLock::NoSignal, timecode: None, rate: FrameRate::FPS_25 };
+    Snapshot {
+        recording: None,
+        next_take: 1,
+        storage_left_secs: None,
+        rec_dir: "/recordings".into(),
+        channels: Vec::new(),
+        ltc: tc("LTC", "Deity TC-1"),
+        ble: tc("BLE", "UltraSync BLUE"),
+        ltc_ble_offset_ms: None,
+        dji: disconnected_dji(),
+        mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
+        ble_link: BleLink { connected: false, rssi_dbm: None },
+        events: Default::default(),
+        demo: false,
+    }
+}
+
+/// One capture stream with stall detection and reopen.
+struct Slot {
+    label: &'static str,
+    cfg: CaptureConfig,
+    cap: Option<Capture>,
+    last_frames: u64,
+    last_progress: Instant,
+    next_retry: Instant,
+    last_open_error: Option<String>,
+}
+
+impl Slot {
+    fn new(label: &'static str, cfg: CaptureConfig) -> Self {
+        let now = Instant::now();
+        Self { label, cfg, cap: None, last_frames: 0, last_progress: now, next_retry: now, last_open_error: None }
+    }
+
+    /// Checks the stream; returns `(rate, channels)` when it was just opened.
+    fn service(&mut self, now: Instant, snap: &mut Snapshot) -> Option<(u32, usize)> {
+        if let Some(cap) = &self.cap {
+            if let Some(err) = cap.last_error.lock().ok().and_then(|mut e| e.take()) {
+                snap.push_event(Level::Warn, format!("{}: {err}", self.label));
+            }
+            let frames = cap.stats.frames.load(Ordering::Relaxed);
+            if frames != self.last_frames {
+                self.last_frames = frames;
+                self.last_progress = now;
+            } else if now.duration_since(self.last_progress) > STALL_AFTER {
+                snap.push_event(Level::Error, format!("{} stopped ({}), reopening", self.label, cap.device_name));
+                self.cap = None;
+                self.next_retry = now + RETRY_EVERY;
+            }
+            return None;
+        }
+        if now < self.next_retry {
+            return None;
+        }
+        match capture::open(&self.cfg) {
+            Ok(cap) => {
+                snap.push_event(
+                    Level::Info,
+                    format!(
+                        "{}: {}, {} Hz, {} ch, buffer {:?}",
+                        self.label, cap.device_name, cap.sample_rate, cap.channels, cap.buffer
+                    ),
+                );
+                let fmt = (cap.sample_rate, usize::from(cap.channels));
+                self.last_frames = 0;
+                self.last_progress = now;
+                self.last_open_error = None;
+                self.cap = Some(cap);
+                Some(fmt)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if self.last_open_error.as_deref() != Some(msg.as_str()) {
+                    snap.push_event(Level::Error, format!("{}: {msg}", self.label));
+                    self.last_open_error = Some(msg);
+                }
+                self.next_retry = now + RETRY_EVERY;
+                None
+            }
+        }
+    }
+
+    /// Hands every available block of interleaved samples to `f`.
+    fn drain(&mut self, mut f: impl FnMut(&[f32], usize)) {
+        let Some(cap) = self.cap.as_mut() else { return };
+        let available = cap.consumer.slots();
+        if available == 0 {
+            return;
+        }
+        let ch = usize::from(cap.channels);
+        if let Ok(chunk) = cap.consumer.read_chunk(available) {
+            let (a, b) = chunk.as_slices();
+            for part in [a, b] {
+                if !part.is_empty() {
+                    f(part, ch);
+                }
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
+/// LTC decoding plus a wall-clock freewheel after loss.
+struct LtcState {
+    channel: u8,
+    from_audio: bool,
+    input: Option<LtcInput>,
+    last_frame: Option<LtcFrame>,
+    /// Last known position while locked: (when, frames since midnight).
+    anchor: Option<(Instant, f64)>,
+    rate_reported: bool,
+}
+
+impl LtcState {
+    fn new(channel: u8, from_audio: bool) -> Self {
+        Self { channel, from_audio, input: None, last_frame: None, anchor: None, rate_reported: false }
+    }
+
+    fn reset(&mut self, rate: u32, channels: usize, snap: &mut Snapshot) {
+        if usize::from(self.channel) > channels {
+            snap.push_event(Level::Error, format!("LTC channel {} not in a {channels}-channel input", self.channel));
+            self.input = None;
+            return;
+        }
+        self.input = Some(LtcInput::new(rate, channels as u16, self.channel));
+        self.rate_reported = false;
+    }
+
+    fn feed(&mut self, part: &[f32], snap: &mut Snapshot) {
+        let Some(input) = self.input.as_mut() else { return };
+        let events = match input.push(part) {
+            Ok(e) => e,
+            Err(e) => {
+                snap.push_event(Level::Error, format!("LTC decoder: {e}"));
+                return;
+            }
+        };
+        for e in events {
+            match e {
+                LtcEvent::Locked => snap.push_event(Level::Info, "LTC locked"),
+                LtcEvent::Lost => {
+                    self.rate_reported = false;
+                    snap.push_event(Level::Warn, "LTC lost, freewheeling");
+                }
+                LtcEvent::Jump(f) => {
+                    self.last_frame = Some(f);
+                    snap.push_event(Level::Warn, format!("LTC jumped to {}", f.timecode));
+                }
+                LtcEvent::Frame(f) => {
+                    if f.rate_confirmed && !self.rate_reported {
+                        self.rate_reported = true;
+                        let drop = if f.drop_frame { " drop-frame" } else { "" };
+                        snap.push_event(Level::Info, format!("LTC rate {} fps{drop}", f.rate.label()));
+                    }
+                    self.last_frame = Some(f);
+                }
+            }
+        }
+    }
+
+    fn now(&mut self, now: Instant) -> (TcLock, Option<Timecode>, FrameRate) {
+        let rate = self.last_frame.map_or(FrameRate::FPS_25, |f| f.rate);
+        let drop = self.last_frame.is_some_and(|f| f.drop_frame);
+        if let Some(input) = self.input.as_ref().filter(|i| i.locked()) {
+            match input.frames_at_sample(input.samples_decoded()) {
+                Some(frames) => {
+                    self.anchor = Some((now, frames));
+                    return (TcLock::Locked, Some(ltc::timecode_at(frames, rate, drop)), rate);
+                }
+                None => return (TcLock::Locked, self.last_frame.map(|f| f.timecode), rate),
+            }
+        }
+        match self.anchor {
+            Some((at, frames)) => {
+                let elapsed = now.duration_since(at).as_secs_f64();
+                let fps = f64::from(rate.num) / f64::from(rate.den);
+                (TcLock::Freewheel, Some(ltc::timecode_at(frames + elapsed * fps, rate, drop)), rate)
+            }
+            None => (TcLock::NoSignal, None, rate),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ltc_freewheels_from_last_anchor() {
+        let mut l = LtcState::new(1, true);
+        let t0 = Instant::now();
+        assert_eq!(l.now(t0).0, TcLock::NoSignal);
+        // As if locked at 10:00:00:00 (25 fps), then lost.
+        l.anchor = Some((t0, (10 * 3600 * 25) as f64));
+        let (lock, tc, _) = l.now(t0 + Duration::from_millis(2_040));
+        assert_eq!(lock, TcLock::Freewheel);
+        assert_eq!(tc.unwrap().to_string(), "10:00:02:01");
+    }
+
+    #[test]
+    fn empty_snapshot_has_no_master() {
+        let s = empty_snapshot();
+        assert!(s.master().is_none());
+        assert!(!s.demo);
+        assert_eq!(s.ltc.lock, TcLock::NoSignal);
+    }
+}

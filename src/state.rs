@@ -17,8 +17,8 @@ pub const MAX_EVENTS: usize = 200;
 pub struct Snapshot {
     pub recording: Option<Recording>,
     pub next_take: u32,
-    /// Remaining recording time on the target storage.
-    pub storage_left_secs: u64,
+    /// Remaining recording time on the target storage, when known.
+    pub storage_left_secs: Option<u64>,
     pub rec_dir: String,
     pub channels: Vec<ChannelMeter>,
     pub ltc: TcSource,
@@ -94,7 +94,7 @@ pub struct TxStatus {
 
 #[derive(Clone, Debug)]
 pub struct MicInStatus {
-    pub device: &'static str,
+    pub device: String,
     pub sample_rate: u32,
     pub open: bool,
 }
@@ -183,7 +183,7 @@ mod tests {
         Snapshot {
             recording: None,
             next_take: 1,
-            storage_left_secs: 0,
+            storage_left_secs: None,
             rec_dir: String::new(),
             channels: vec![],
             ltc,
@@ -198,7 +198,7 @@ mod tests {
                     TxStatus { name: String::new(), battery_pct: None, link: false },
                 ],
             },
-            mic_in: MicInStatus { device: "", sample_rate: 48_000, open: false },
+            mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
             ble_link: BleLink { connected: false, rssi_dbm: None },
             events: VecDeque::new(),
             demo: true,

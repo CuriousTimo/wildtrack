@@ -3,7 +3,9 @@ mod commands;
 mod demo;
 mod dji;
 mod ltc;
+mod live;
 mod ltc_file;
+mod meters;
 mod state;
 mod timecode;
 mod tui;
@@ -23,6 +25,22 @@ struct Cli {
     /// Run the terminal UI with simulated devices (no hardware needed).
     #[arg(long)]
     demo: bool,
+
+    /// Main audio input, part of its name (the DJI receiver); default input if omitted.
+    #[arg(long)]
+    audio_device: Option<String>,
+
+    /// Separate input carrying LTC (e.g. the RK809 mic in), part of its name.
+    #[arg(long)]
+    ltc_device: Option<String>,
+
+    /// One-based LTC channel (of --ltc-device, or of the main input without it).
+    #[arg(long)]
+    ltc_channel: Option<u8>,
+
+    /// Fixed audio buffer size in frames (e.g. 128).
+    #[arg(long)]
+    buffer: Option<u32>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -95,8 +113,17 @@ fn main() -> ExitCode {
             .map_err(|e| format!("{}: {e}", file.display()).into()),
         None if cli.demo => tui::run(&mut demo::Demo::new()).map(|()| true).map_err(Into::into),
         None => {
-            eprintln!("Try `wildtrack --demo`, or `wildtrack help` for the hardware test commands.");
-            return ExitCode::from(2);
+            let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
+            let mut live = live::Live::new(live::LiveConfig {
+                audio: CaptureConfig {
+                    device: cli.audio_device,
+                    buffer_frames: cli.buffer,
+                    ..Default::default()
+                },
+                ltc_device: cli.ltc_device,
+                ltc_channel,
+            });
+            tui::run(&mut live).map(|()| true).map_err(Into::into)
         }
     };
     match result {

@@ -55,10 +55,17 @@ Uses a chosen LTC crate (`timecode-tools` preferred). It decodes the mic-in stre
 
   Still open: the hardware check on the TC-1.
 
-### D6. TUI on live data (phase 1) ⬜
+### D6. TUI on live data (phase 1) 🟨
 A real `Source` replaces the demo for audio, DJI and LTC: meters come from real peaks/RMS and the LTC row shows real lock state. `--demo` keeps working.
 - **Done when:** over SSH the dashboard shows live meters for both mics plus the LTC input level, LTC timecode and lock, DJI status, and events for attach/detach and LTC loss.
 - **Needs:** D3, D4, D5.
+- **Progress:** `src/live.rs`. Start it with `wildtrack --audio-device <name> [--ltc-device <name>] [--ltc-channel N] [--buffer N]`.
+  - Real meters with hold and clip.
+  - LTC lock/lost/jump events, rate confirmation, and a wall-clock freewheel (FREE) after loss.
+  - DJI status from a poller thread.
+  - Stalled streams are reopened every 2 s.
+
+  Checked on the Mac with a USB input. Still open: the check with the DJI receiver and the TC-1.
 
 ---
 
