@@ -5,6 +5,8 @@
 //! audio must never wait for them; it only reads the latest report.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,12 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 /// A destination that has not answered for this long is not used.
 const SILENT_AFTER: Duration = Duration::from_secs(10);
 
+/// Below this much free space a destination counts as full: about a minute
+/// of stereo audio, so a take does not start only to fail at once.
+const MIN_FREE_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest file FAT32 can hold.
+pub const FAT32_MAX_FILE: u64 = u32::MAX as u64;
+
 /// Where Linux mounts removable drives.
 #[cfg(unix)]
 const MOUNT_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
@@ -25,6 +33,9 @@ pub struct Report {
     pub free_bytes: u64,
     /// Next free take number in the folder of this day.
     pub next_take: (NaiveDate, u32),
+    /// The largest file the drive can hold, when that is a limit in
+    /// practice (FAT32: 4 GiB).
+    pub max_file_bytes: Option<u64>,
 }
 
 /// One destination, as last reported by its watcher.
@@ -34,23 +45,45 @@ pub struct Dest {
     /// The last answer; `Err` says why the destination cannot be used.
     last: Option<Result<Report, String>>,
     last_at: Instant,
+    /// A take failed here. Until the watcher has written a test file, the
+    /// destination is not offered again: a pulled or dead card can still
+    /// look fine to every other check.
+    suspect: Arc<AtomicBool>,
 }
 
 impl Dest {
     pub fn watch(dir: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         let watched = dir.clone();
+        let dest = Self::new(dir, rx);
+        let suspect = dest.suspect.clone();
         // If this fails, the destination counts as silent and is not used.
         let _ = std::thread::Builder::new().name("storage".into()).spawn(move || {
-            while tx.send(check(&watched, Local::now())).is_ok() {
+            loop {
+                let mut report = check(&watched, Local::now());
+                if report.is_ok() && suspect.load(Ordering::Relaxed) {
+                    match probe(&watched) {
+                        Ok(()) => suspect.store(false, Ordering::Relaxed),
+                        Err(e) => report = Err(format!("failed: {}", reason(&e))),
+                    }
+                }
+                if tx.send(report).is_err() {
+                    break;
+                }
                 std::thread::sleep(POLL_EVERY);
             }
         });
-        Self::new(dir, rx)
+        dest
     }
 
     fn new(dir: PathBuf, rx: mpsc::Receiver<Result<Report, String>>) -> Self {
-        Self { dir, rx, last: None, last_at: Instant::now() }
+        Self { dir, rx, last: None, last_at: Instant::now(), suspect: Arc::default() }
+    }
+
+    /// A take failed on this destination: do not trust it until a test
+    /// write has succeeded.
+    pub fn distrust(&self) {
+        self.suspect.store(true, Ordering::Relaxed);
     }
 
     /// Takes in new reports.
@@ -78,6 +111,7 @@ impl Dest {
         match &self.last {
             None => Err("checking"),
             Some(Err(e)) => Err(e),
+            Some(Ok(_)) if self.suspect.load(Ordering::Relaxed) => Err("failed, testing"),
             Some(Ok(r)) => Ok(r),
         }
     }
@@ -97,7 +131,58 @@ fn check(dir: &Path, at: DateTime<Local>) -> Result<Report, String> {
     std::fs::create_dir_all(dir).map_err(|e| reason(&e))?;
     writable(dir)?;
     let free_bytes = fs4::available_space(dir).map_err(|e| reason(&e))?;
-    Ok(Report { free_bytes, next_take: (at.date_naive(), recorder::next_take(dir, at)) })
+    if free_bytes < MIN_FREE_BYTES {
+        return Err("full".into());
+    }
+    let fat32 = std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|mounts| fs_type(&mounts, &resolved(dir)))
+        .is_some_and(|fs| fs == "vfat" || fs == "msdos");
+    Ok(Report {
+        free_bytes,
+        next_take: (at.date_naive(), recorder::next_take(dir, at)),
+        max_file_bytes: fat32.then_some(FAT32_MAX_FILE),
+    })
+}
+
+/// Writes, syncs and removes a small file: the proof that the drive takes data.
+fn probe(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = dir.join(".wildtrack-test");
+    let result = std::fs::File::create(&path).and_then(|mut f| {
+        f.write_all(&[0u8; 4096])?;
+        f.sync_all()
+    });
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// `dir` with symlinks resolved, as far as it exists.
+fn resolved(dir: &Path) -> PathBuf {
+    let existing = dir.ancestors().find_map(|a| a.canonicalize().ok().map(|real| (a, real)));
+    match existing {
+        Some((a, real)) => real.join(dir.strip_prefix(a).unwrap_or(Path::new(""))),
+        None => dir.to_path_buf(),
+    }
+}
+
+/// The type of the file system `path` is on ("ext4", "vfat", "exfat", …),
+/// from the text of Linux's `/proc/self/mountinfo`.
+fn fs_type(mountinfo: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mountinfo.lines() {
+        // "36 35 98:0 /root /mount/point options … - type source options"
+        let Some((before, after)) = line.split_once(" - ") else { continue };
+        let (Some(point), Some(fs)) = (before.split(' ').nth(4), after.split(' ').next()) else { continue };
+        // Spaces in mount points are written as \040.
+        let point = point.replace("\\040", " ");
+        let depth = Path::new(&point).components().count();
+        // The deepest mount point wins; of equals, the later one covers the earlier.
+        if path.starts_with(&point) && best.is_none_or(|(d, _)| depth >= d) {
+            best = Some((depth, fs));
+        }
+    }
+    best.map(|(_, fs)| fs.to_string())
 }
 
 fn reason(e: &std::io::Error) -> String {
@@ -123,11 +208,17 @@ fn writable(_dir: &Path) -> Result<(), String> {
 /// An error when `dir` is meant for a removable drive (`/media/…`, `/mnt/…`)
 /// that is not mounted. Its mount point is then an ordinary folder on the
 /// system disk, and recording there would go unnoticed.
+///
+/// Symlinks are followed first, so a link to `/media/…` from elsewhere is
+/// checked as well.
 pub fn ensure_mounted(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
-    for root in MOUNT_ROOTS.map(Path::new) {
-        if dir.starts_with(root) {
-            return if mounted_below(dir, root) { Ok(()) } else { Err("not mounted".into()) };
+    {
+        let dir = resolved(dir);
+        for root in MOUNT_ROOTS.map(Path::new) {
+            if dir.starts_with(root) {
+                return if mounted_below(&dir, root) { Ok(()) } else { Err("not mounted".into()) };
+            }
         }
     }
     let _ = dir;
@@ -155,7 +246,7 @@ mod tests {
     }
 
     fn report(day: NaiveDate, next: u32) -> Result<Report, String> {
-        Ok(Report { free_bytes: 1_000, next_take: (day, next) })
+        Ok(Report { free_bytes: 1_000, next_take: (day, next), max_file_bytes: None })
     }
 
     #[test]
@@ -172,6 +263,57 @@ mod tests {
         tx.send(Err("not mounted".into())).unwrap();
         d.poll(t0);
         assert_eq!(d.status(t0), Err("not mounted"));
+    }
+
+    #[test]
+    fn a_destination_that_failed_must_prove_itself() {
+        let (tx, rx) = mpsc::channel();
+        let mut d = Dest::new("x".into(), rx);
+        tx.send(report(Local::now().date_naive(), 1)).unwrap();
+        d.poll(d.last_at);
+        d.distrust();
+        assert_eq!(d.status(d.last_at), Err("failed, testing"));
+        // The watcher clears the flag after a test write.
+        d.suspect.store(false, Ordering::Relaxed);
+        assert!(d.status(d.last_at).is_ok());
+    }
+
+    #[test]
+    fn test_write_leaves_nothing_behind() {
+        let dir = temp_dir("probe");
+        assert!(probe(&dir).is_err(), "no such folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        probe(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_system_type_comes_from_the_deepest_mount() {
+        let mounts = "\
+22 1 179:2 / / rw,noatime - ext4 /dev/mmcblk0p2 rw
+40 22 8:1 / /media/pi/SD\\040CARD rw,nosuid - vfat /dev/sda1 rw,fmask=0022
+41 22 259:1 / /mnt/nvme rw - ext4 /dev/nvme0n1p1 rw
+42 22 8:17 / /media/pi/big rw - exfat /dev/sdb1 rw
+garbage line
+";
+        let fs = |p: &str| fs_type(mounts, Path::new(p));
+        assert_eq!(fs("/media/pi/SD CARD/2026-12-23").as_deref(), Some("vfat"));
+        assert_eq!(fs("/media/pi/big").as_deref(), Some("exfat"));
+        assert_eq!(fs("/mnt/nvme/takes").as_deref(), Some("ext4"));
+        assert_eq!(fs("/recordings").as_deref(), Some("ext4"));
+        assert_eq!(fs_type("", Path::new("/recordings")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_unmounted_drive_is_noticed_too() {
+        let root = temp_dir("link");
+        std::fs::create_dir_all(root.join("real/takes")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let real = root.join("real").canonicalize().unwrap();
+        assert_eq!(resolved(&root.join("link/takes/new/folder")), real.join("takes/new/folder"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

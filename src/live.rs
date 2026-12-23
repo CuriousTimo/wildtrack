@@ -35,8 +35,13 @@ const STALL_AFTER: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 const DJI_POLL: Duration = Duration::from_millis(500);
 const LOSS_REPORT_EVERY: Duration = Duration::from_secs(2);
-/// How long REC waits for the files to open; far below the ring buffer length.
-const OPEN_WITHIN: Duration = Duration::from_millis(1500);
+/// A resume that found a destination but could not start is tried again
+/// after this long.
+const RESUME_RETRY: Duration = Duration::from_secs(10);
+/// How long quitting waits for the files of the last take.
+const FINISH_WITHIN: Duration = Duration::from_secs(12);
+/// A second REC/STOP key within this time is a bounce, not a decision.
+const TOGGLE_GUARD: Duration = Duration::from_millis(400);
 /// How long the start waits for the drives' first reports (take numbers).
 const FIRST_REPORT_WITHIN: Duration = Duration::from_millis(500);
 
@@ -58,6 +63,8 @@ pub struct LiveConfig {
     pub format: SampleFormat,
     /// BLE timecode; `None` disables it.
     pub ble: Option<BleConfig>,
+    /// Shown as the first events (what happened before the recorder started).
+    pub notes: Vec<(Level, String)>,
 }
 
 /// A take being written to one or more destinations.
@@ -66,6 +73,8 @@ struct Take {
     writers: Vec<Writer>,
     /// Destinations (indices into `dests`) that failed during this take.
     failed: Vec<usize>,
+    /// Destinations that could not be used when the take started.
+    skipped: Vec<usize>,
     /// The input's running totals when the take started.
     losses_before: Losses,
     next_drop_report: Instant,
@@ -77,6 +86,18 @@ struct Writer {
     rec: Recorder,
     /// `rec.dropped` at the last event about it.
     reported_dropped: u64,
+    /// The file's name has been reported (it exists).
+    open_reported: bool,
+    /// The drive has not taken data for a while, and that has been reported.
+    stalled: bool,
+}
+
+/// What a stream hands out when it is drained.
+enum Chunk<'a> {
+    /// Interleaved samples, whole frames.
+    Audio(&'a [f32]),
+    /// This many samples were lost at this point (the ring buffer was full).
+    Lost(u64),
 }
 
 /// Audio lost before it reached the recorder, since the program started.
@@ -104,6 +125,11 @@ pub struct Live {
     closing: Vec<Writer>,
     /// The input went away during a take: record again when it is back.
     resume: bool,
+    /// Not before this moment.
+    resume_retry: Instant,
+    /// "No destination to resume on" has been reported.
+    resume_blocked: bool,
+    last_toggle: Option<Instant>,
     /// The last take started in this run.
     last_take: Option<(NaiveDate, u32)>,
     /// One per `--rec-dir`.
@@ -135,6 +161,9 @@ impl Live {
 
         let mut snap = empty_snapshot();
         snap.push_event(Level::Info, "Live mode");
+        for (level, text) in cfg.notes {
+            snap.push_event(level, text);
+        }
         if ltc.is_none() {
             snap.push_event(Level::Info, "LTC disabled (use --ltc-channel)");
         }
@@ -170,6 +199,9 @@ impl Live {
             take: None,
             closing: Vec::new(),
             resume: false,
+            resume_retry: Instant::now(),
+            resume_blocked: false,
+            last_toggle: None,
             last_take: None,
         }
     }
@@ -178,7 +210,6 @@ impl Live {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
-        let mut resume_now = false;
         let Self {
             snap,
             audio,
@@ -191,6 +222,7 @@ impl Live {
             take,
             closing,
             resume,
+            resume_blocked,
             last_take,
             dests,
             dest_bad,
@@ -219,7 +251,6 @@ impl Live {
             if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
                 l.reset(rate, ch, snap);
             }
-            resume_now = *resume;
         }
         if let Some(slot) = ltc_slot.as_mut()
             && let Some((rate, ch)) = slot.service(now, snap)
@@ -237,27 +268,43 @@ impl Live {
             snap.push_event(Level::Error, "Recording stopped: audio input lost. It resumes when the input is back");
             stop_take(t, audio.losses, closing, dests, snap);
             *resume = true;
+            *resume_blocked = false;
         }
-        snap.rec_waiting = *resume;
 
-        // Drain audio into the take, meters (and LTC when it rides on the main input).
-        audio.drain(|part, ch| {
-            if let Some(t) = take.as_mut() {
-                t.writers.iter_mut().for_each(|w| w.rec.write(part));
+        // Drain audio into the take, meters (and LTC when it rides on the
+        // main input). Where audio was lost, the take and the decoder get
+        // silence of the same length, so what follows keeps its place in time.
+        audio.drain(|chunk, ch| match chunk {
+            Chunk::Audio(part) => {
+                if let Some(t) = take.as_mut() {
+                    t.writers.iter_mut().for_each(|w| w.rec.write(part));
+                }
+                for (i, &s) in part.iter().enumerate() {
+                    meters[i % ch].add(s);
+                }
+                if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
+                    l.feed(part, snap);
+                }
             }
-            for (i, &s) in part.iter().enumerate() {
-                meters[i % ch].add(s);
-            }
-            if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
-                l.feed(part, snap);
+            Chunk::Lost(samples) => {
+                if let Some(t) = take.as_mut() {
+                    t.writers.iter_mut().for_each(|w| w.rec.silence(samples));
+                }
+                if let Some(l) = ltc.as_mut().filter(|l| l.from_audio) {
+                    l.lost(samples, snap);
+                }
             }
         });
         if let Some(slot) = ltc_slot.as_mut() {
-            slot.drain(|part, ch| {
-                if let Some(l) = ltc.as_mut() {
-                    let pick = usize::from(l.channel) - 1;
-                    part.iter().skip(pick).step_by(ch).for_each(|&s| ltc_meter.add(s));
-                    l.feed(part, snap);
+            slot.drain(|chunk, ch| {
+                let Some(l) = ltc.as_mut() else { return };
+                match chunk {
+                    Chunk::Audio(part) => {
+                        let pick = usize::from(l.channel) - 1;
+                        part.iter().skip(pick).step_by(ch).for_each(|&s| ltc_meter.add(s));
+                        l.feed(part, snap);
+                    }
+                    Chunk::Lost(samples) => l.lost(samples, snap),
                 }
             });
         }
@@ -270,16 +317,39 @@ impl Live {
                 None => true,
                 Some(e) => {
                     t.failed.push(w.dest);
+                    // Not offered again until a test write has succeeded.
+                    dests[w.dest].distrust();
                     let dir = dests[w.dest].dir.display();
                     snap.push_event(Level::Error, format!("Destination {dir} failed: {e}"));
                     false
                 }
             });
+            for w in t.writers.iter_mut() {
+                let dir = dests[w.dest].dir.display();
+                if !w.open_reported && w.rec.opened() {
+                    w.open_reported = true;
+                    snap.push_event(Level::Info, format!("  → {}", w.rec.path.display()));
+                }
+                // A card can stall for seconds and recover without loss (the
+                // queue holds the audio), so this is shown, not acted on.
+                let stalled = w.rec.quiet_for() >= recorder::STALLED_AFTER;
+                if stalled != w.stalled {
+                    w.stalled = stalled;
+                    let (level, text) = match stalled {
+                        true => (Level::Warn, format!("Destination {dir} is not taking data; audio is queued")),
+                        false => (Level::Info, format!("Destination {dir} is writing again")),
+                    };
+                    snap.push_event(level, text);
+                }
+            }
             if now >= t.next_drop_report {
                 for w in t.writers.iter_mut().filter(|w| w.rec.dropped > w.reported_dropped) {
                     let lost = w.rec.dropped - w.reported_dropped;
                     let dir = dests[w.dest].dir.display();
-                    snap.push_event(Level::Error, format!("Destination {dir} is too slow: {lost} samples lost"));
+                    snap.push_event(
+                        Level::Error,
+                        format!("Destination {dir} is too slow: {lost} samples lost (silence in the file)"),
+                    );
                     w.reported_dropped = w.rec.dropped;
                     t.next_drop_report = now + LOSS_REPORT_EVERY;
                 }
@@ -309,7 +379,10 @@ impl Live {
                     let file = w.rec.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                     snap.push_event(Level::Info, format!("STOP {file}: {} frames on {dir}", sum.frames));
                 }
-                Err(e) => snap.push_event(Level::Error, format!("STOP on {dir} failed: {e}")),
+                Err(e) => {
+                    dests[w.dest].distrust();
+                    snap.push_event(Level::Error, format!("STOP on {dir} failed: {e}"));
+                }
             }
             if w.rec.dropped > w.reported_dropped {
                 let lost = w.rec.dropped - w.reported_dropped;
@@ -325,8 +398,12 @@ impl Live {
                 let (level, text) = match e {
                     DjiEvent::Attached(id) => (Level::Info, format!("DJI receiver attached ({id})")),
                     DjiEvent::Detached(id) => (Level::Error, format!("DJI receiver detached ({id})")),
-                    DjiEvent::StereoApplied(_) => (Level::Info, "DJI receiver switched to Stereo".into()),
+                    DjiEvent::StereoRequested(_) => (Level::Info, "DJI receiver is in Mono: Stereo requested".into()),
+                    DjiEvent::StereoConfirmed(_) => (Level::Info, "DJI receiver is now in Stereo".into()),
                     DjiEvent::StereoFailed { error, .. } => (Level::Error, format!("DJI Stereo failed: {error}")),
+                    DjiEvent::StereoIgnored(_) => {
+                        (Level::Error, "DJI receiver stays in Mono: set Stereo on the receiver itself".into())
+                    }
                     DjiEvent::PermissionDenied => {
                         (Level::Error, "DJI receiver: no USB permission (run `wildtrack dji` for the udev rule)".into())
                     }
@@ -360,8 +437,8 @@ impl Live {
         // Timecode sources. The LTC position belongs to the moment its last
         // sample arrived, which is not this tick's `now`.
         if let Some(l) = ltc.as_mut() {
-            let stream = ltc_slot.as_ref().map_or(audio.drained_at, |s| s.drained_at);
-            l.update(stream.unwrap_or(now), now);
+            let slot = ltc_slot.as_ref().unwrap_or(&*audio);
+            l.update(slot.drained_at, slot.cap.is_some(), now, snap);
             let (lock, timecode, rate) = l.now(now);
             snap.ltc.lock = lock;
             snap.ltc.timecode = timecode;
@@ -394,19 +471,24 @@ impl Live {
             .enumerate()
             .map(|(i, d)| {
                 let status = d.status(now);
+                let writer = take.as_ref().and_then(|t| t.writers.iter().find(|w| w.dest == i));
+                // On FAT32 a take ends at 4 GiB, however much room is left.
+                let limit = status.ok().and_then(|r| r.max_file_bytes);
                 DestStatus {
                     path: d.dir.display().to_string(),
-                    free_secs: status.ok().map(|r| r.free_bytes / bytes_per_sec),
-                    state: if take.as_ref().is_some_and(|t| t.writers.iter().any(|w| w.dest == i)) {
-                        DestState::Recording
-                    } else if take.as_ref().is_some_and(|t| t.failed.contains(&i)) {
-                        DestState::Failed
-                    } else if status.is_err() {
-                        DestState::Unavailable
-                    } else {
-                        DestState::Ready
+                    free_secs: status.ok().map(|r| r.free_bytes.min(limit.unwrap_or(u64::MAX)) / bytes_per_sec),
+                    state: match writer {
+                        Some(w) if w.stalled => DestState::Stalled,
+                        Some(_) => DestState::Recording,
+                        None if take.as_ref().is_some_and(|t| t.failed.contains(&i)) => DestState::Failed,
+                        None if status.is_err() => DestState::Unavailable,
+                        None => DestState::Ready,
                     },
-                    note: status.err().unwrap_or_default().to_string(),
+                    note: match status {
+                        Err(why) => why.to_string(),
+                        Ok(_) if limit.is_some() => "FAT32".to_string(),
+                        Ok(_) => String::new(),
+                    },
                 }
             })
             .collect();
@@ -414,7 +496,7 @@ impl Live {
         snap.storage_left_secs = snap
             .destinations
             .iter()
-            .filter(|d| matches!(d.state, DestState::Ready | DestState::Recording))
+            .filter(|d| matches!(d.state, DestState::Ready | DestState::Recording | DestState::Stalled))
             .filter_map(|d| d.free_secs)
             .min();
         if take.is_none() {
@@ -431,26 +513,48 @@ impl Live {
             open: mic_open,
         };
 
-        if resume_now {
-            self.resume = false;
-            self.snap.rec_waiting = false;
-            self.snap.push_event(Level::Info, "Audio input is back: resuming in a new take");
-            self.start_take();
+        snap.audio_in = MicInStatus {
+            device: audio.cap.as_ref().map_or_else(|| "not open".into(), |c| c.device_name.clone()),
+            sample_rate: audio.cap.as_ref().map_or(0, |c| c.sample_rate),
+            open: audio.cap.is_some(),
+        };
+
+        // Resume once the input delivers audio again (an open stream is not
+        // enough: the take is stamped for the arrival of real samples) and
+        // there is somewhere to record to.
+        if self.resume && self.take.is_none() && self.audio.drained_at.is_some() && now >= self.resume_retry {
+            if self.dests.iter().any(|d| d.status(now).is_ok()) {
+                self.snap.push_event(Level::Info, "Audio input is back: resuming in a new take");
+                self.resume = !self.start_take();
+                self.resume_retry = now + RESUME_RETRY;
+                self.resume_blocked = false;
+            } else if !self.resume_blocked {
+                self.resume_blocked = true;
+                self.snap.push_event(
+                    Level::Error,
+                    "Audio input is back, but no destination is usable: recording resumes when one is",
+                );
+            }
         }
+        self.snap.rec_waiting = self.resume;
     }
 }
 
 impl Live {
-    fn start_take(&mut self) {
+    /// Starts a take; whether one is running afterwards.
+    fn start_take(&mut self) -> bool {
         let Some(cap) = self.audio.cap.as_ref() else {
             self.snap.push_event(Level::Warn, "REC: no audio input open");
-            return;
+            return false;
         };
         let (sample_rate, channels) = (cap.sample_rate, cap.channels);
         // The take's first sample is the one after the last sample drained,
         // so everything is stamped for the moment that one arrived.
         let now = Instant::now();
-        let t0 = self.audio.drained_at.unwrap_or(self.last_tick);
+        let Some(t0) = self.audio.drained_at else {
+            self.snap.push_event(Level::Warn, "REC: the audio input has not delivered audio yet, try again");
+            return false;
+        };
         let since = chrono::Duration::from_std(now.saturating_duration_since(t0)).unwrap_or_default();
         let started = Local::now() - since;
         let take = storage::next_take(&self.dests, self.last_take, started.date_naive(), now);
@@ -473,6 +577,15 @@ impl Live {
                         text
                     }
                 };
+                let remembered = std::ptr::eq(source, &self.snap.ltc)
+                    && self.ltc.as_ref().and_then(|l| l.last_frame).is_some_and(|f| f.rate_remembered);
+                if remembered {
+                    by.push_str(", frame rate from before the last loss of signal");
+                    warnings.push((
+                        Level::Warn,
+                        format!("REC stamped as {} fps, measured before the last LTC loss or jump", rate.label()),
+                    ));
+                }
                 if source.rate_assumed {
                     let ntsc = if rate.nominal() == 24 { "23.976" } else { "29.97" };
                     by.push_str(", frame rate not measured yet");
@@ -501,6 +614,9 @@ impl Live {
                 )
             }
         };
+        if self.snap.dji.connected && !self.snap.dji.stereo {
+            warnings.push((Level::Warn, "REC while the DJI receiver is not in Stereo: tracks may be a mix".into()));
+        }
         for (level, text) in warnings {
             self.snap.push_event(level, text);
         }
@@ -515,42 +631,41 @@ impl Live {
         let format = self.format;
         let info =
             TakeInfo { take, sample_rate, channels, format, time_reference, rate, stamped_by, track_names, started };
-        // Open on all destinations at once; none may hold up the others.
-        let mut opening = Vec::new();
-        let mut failed = Vec::new();
+        // Every destination opens its file on its own thread and takes the
+        // audio from the first sample on: a slow card holds up neither the
+        // others nor this thread. A file that cannot be opened shows up as a
+        // failed destination in the next ticks.
+        let mut writers = Vec::new();
+        let (mut failed, mut skipped) = (Vec::new(), Vec::new());
+        let bytes_per_sec = u64::from(sample_rate) * u64::from(channels) * format.bytes();
         for (d, dest) in self.dests.iter().enumerate() {
             let dir = dest.dir.display();
-            if let Err(why) = dest.status(now) {
-                self.snap.push_event(Level::Error, format!("REC on {dir} skipped: {why}"));
-                failed.push(d);
-                continue;
+            let report = match dest.status(now) {
+                Ok(report) => report,
+                Err(why) => {
+                    self.snap.push_event(Level::Error, format!("REC not on {dir}: {why}"));
+                    skipped.push(d);
+                    continue;
+                }
+            };
+            if let Some(limit) = report.max_file_bytes {
+                let secs = limit / bytes_per_sec;
+                let text = format!("{dir} is FAT32: the take ends there after {}h{:02}m", secs / 3600, secs / 60 % 60);
+                self.snap.push_event(Level::Warn, text);
             }
             match Recorder::start(&dest.dir, info.clone()) {
-                Ok(rec) => opening.push((d, rec)),
-                Err(e) => {
-                    self.snap.push_event(Level::Error, format!("REC on {dir} failed: {e}"));
-                    failed.push(d);
-                }
-            }
-        }
-        let deadline = now + OPEN_WITHIN;
-        let mut writers = Vec::new();
-        for (d, rec) in opening {
-            match rec.wait_open(deadline) {
                 Ok(rec) => {
-                    self.snap.push_event(Level::Info, format!("  → {}", rec.path.display()));
-                    writers.push(Writer { dest: d, rec, reported_dropped: 0 });
+                    writers.push(Writer { dest: d, rec, reported_dropped: 0, open_reported: false, stalled: false })
                 }
                 Err(e) => {
-                    let dir = self.dests[d].dir.display();
                     self.snap.push_event(Level::Error, format!("REC on {dir} failed: {e}"));
                     failed.push(d);
                 }
             }
         }
         if writers.is_empty() {
-            self.snap.push_event(Level::Error, "REC failed: no destination could be opened");
-            return;
+            self.snap.push_event(Level::Error, "REC failed: no destination is usable");
+            return false;
         }
         let (n, total) = (writers.len(), self.dests.len());
         self.snap.push_event(
@@ -563,7 +678,8 @@ impl Live {
         self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
         self.snap.next_take = take;
         self.last_take = Some((started.date_naive(), take));
-        self.take = Some(Take { writers, failed, losses_before: self.audio.losses, next_drop_report: now });
+        self.take = Some(Take { writers, failed, skipped, losses_before: self.audio.losses, next_drop_report: now });
+        true
     }
 }
 
@@ -573,7 +689,10 @@ fn stop_take(take: Take, losses: Losses, closing: &mut Vec<Writer>, dests: &[Des
     let dropped = losses.dropped - take.losses_before.dropped;
     let gaps = losses.gaps - take.losses_before.gaps;
     if dropped > 0 || gaps > 0 {
-        snap.push_event(Level::Error, format!("Take has holes: {dropped} samples dropped, {gaps} input gaps"));
+        snap.push_event(
+            Level::Error,
+            format!("Take has holes: {dropped} samples dropped (now silence), {gaps} input gaps"),
+        );
     }
     for mut w in take.writers {
         w.rec.begin_stop();
@@ -581,6 +700,9 @@ fn stop_take(take: Take, losses: Losses, closing: &mut Vec<Writer>, dests: &[Des
     }
     for d in take.failed {
         snap.push_event(Level::Warn, format!("Take incomplete on {} (destination failed)", dests[d].dir.display()));
+    }
+    for d in take.skipped {
+        snap.push_event(Level::Warn, format!("Take not on {} (not usable at REC)", dests[d].dir.display()));
     }
 }
 
@@ -590,20 +712,53 @@ impl Source for Live {
         &self.snap
     }
 
+    /// Ends a running take and waits until its files are finished (each
+    /// writer gives up by itself after a while), so the last events exist.
+    fn finish(&mut self) {
+        self.resume = false;
+        if let Some(t) = self.take.take() {
+            self.snap.recording = None;
+            self.snap.push_event(Level::Info, "Wildtrack is stopping: ending the take");
+            stop_take(t, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
+        }
+        let give_up = Instant::now() + FINISH_WITHIN;
+        while !self.closing.is_empty() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+            self.tick();
+        }
+    }
+
     fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::ToggleRecord => match self.take.take() {
-                Some(t) => {
-                    self.snap.recording = None;
-                    stop_take(t, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
+            Command::ToggleRecord => {
+                // A bounced or repeated key must not stop the take it started.
+                let now = Instant::now();
+                if self.last_toggle.is_some_and(|t| now.duration_since(t) < TOGGLE_GUARD) {
+                    return;
                 }
-                None if self.resume => {
-                    self.resume = false;
-                    self.snap.rec_waiting = false;
-                    self.snap.push_event(Level::Info, "Resume cancelled");
+                self.last_toggle = Some(now);
+                match self.take.take() {
+                    Some(t) => {
+                        self.snap.recording = None;
+                        stop_take(t, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
+                    }
+                    None if self.resume => {
+                        self.resume = false;
+                        self.snap.rec_waiting = false;
+                        self.snap.push_event(Level::Info, "Resume cancelled");
+                    }
+                    None => {
+                        self.start_take();
+                    }
                 }
-                None => self.start_take(),
-            },
+            }
+            Command::TerminalLost => {
+                let text = match self.take.is_some() || self.resume {
+                    true => "Screen lost: recording goes on. To stop it: `pkill wildtrack` from a new login",
+                    false => "Screen lost",
+                };
+                self.snap.push_event(Level::Warn, text);
+            }
             Command::Mark => {
                 let at = self.snap.master().and_then(|m| m.timecode).map_or("no timecode".into(), |t| t.to_string());
                 self.snap.push_event(Level::Info, format!("MARK at {at}"));
@@ -649,9 +804,11 @@ fn empty_snapshot() -> Snapshot {
         ltc_ble_offset_ms: None,
         dji: disconnected_dji(),
         mic_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
+        audio_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
         ble_link: BleLink { connected: false, rssi_dbm: None },
         destinations: Vec::new(),
         events: Default::default(),
+        events_total: 0,
         demo: false,
         stalled: false,
     }
@@ -680,8 +837,18 @@ struct Slot {
     /// Totals at the last event about them.
     reported: Losses,
     next_loss_report: Instant,
-    /// When the last sample handed out by `drain` arrived.
+    /// When the last sample handed out by `drain` arrived; `None` until
+    /// the current stream has delivered audio.
     drained_at: Option<Instant>,
+    /// Samples the current stream dropped that `drain` has passed on as lost.
+    padded: u64,
+    /// Backend errors since the last event about them, and the first one.
+    stream_errors: u64,
+    stream_error: Option<String>,
+    next_error_report: Instant,
+    /// The real-time priority of the current stream's thread is known.
+    rt_checked: bool,
+    rt_warned: bool,
 }
 
 impl Slot {
@@ -700,14 +867,43 @@ impl Slot {
             reported: Losses::default(),
             next_loss_report: now,
             drained_at: None,
+            padded: 0,
+            stream_errors: 0,
+            stream_error: None,
+            next_error_report: now,
+            rt_checked: false,
+            rt_warned: false,
         }
     }
 
     /// Checks the stream; returns `(rate, channels)` when it was just opened.
     fn service(&mut self, now: Instant, snap: &mut Snapshot) -> Option<(u32, usize)> {
         if let Some(cap) = &mut self.cap {
+            // An xrun storm is one line per period, not one per error.
             while let Some(err) = cap.take_error() {
-                snap.push_event(Level::Warn, format!("{}: {err}", self.label));
+                self.stream_errors += 1;
+                self.stream_error.get_or_insert_with(|| err.to_string());
+            }
+            if let Some(first) = self.stream_error.take_if(|_| now >= self.next_error_report) {
+                let text = match self.stream_errors {
+                    1 => format!("{}: {first}", self.label),
+                    n => format!("{}: {n} stream errors, the first: {first}", self.label),
+                };
+                snap.push_event(Level::Warn, text);
+                self.stream_errors = 0;
+                self.next_error_report = now + LOSS_REPORT_EVERY;
+            }
+            if !self.rt_checked {
+                let rt = cap.stats.realtime.load(Ordering::Relaxed);
+                self.rt_checked = rt != capture::RT_PENDING;
+                if rt > 0 && !self.rt_warned {
+                    self.rt_warned = true;
+                    let why = std::io::Error::from_raw_os_error(rt);
+                    snap.push_event(
+                        Level::Warn,
+                        format!("{}: no real-time priority ({why}); see docs/PI-SETUP.md", self.label),
+                    );
+                }
             }
             let current = Losses {
                 dropped: cap.stats.dropped.load(Ordering::Relaxed),
@@ -743,15 +939,27 @@ impl Slot {
         }
         match capture::open(&self.cfg) {
             Ok(cap) => {
+                let id = if cap.device_id.is_empty() { String::new() } else { format!(" ({})", cap.device_id) };
                 snap.push_event(
                     Level::Info,
                     format!(
-                        "{}: {}, {} Hz, {} ch, buffer {:?}",
-                        self.label, cap.device_name, cap.sample_rate, cap.channels, cap.buffer
+                        "{}: {}{id}, {} Hz, {} ch, {:?}, buffer {:?}",
+                        self.label, cap.device_name, cap.sample_rate, cap.channels, cap.format, cap.buffer
                     ),
                 );
+                if cap.format == cpal::SampleFormat::I16 {
+                    snap.push_event(
+                        Level::Warn,
+                        format!(
+                            "{} delivers 16-bit audio. If the device can do more, name its plughw: id (`wildtrack devices`)",
+                            self.label
+                        ),
+                    );
+                }
                 let fmt = (cap.sample_rate, usize::from(cap.channels));
                 self.last_frames = 0;
+                self.padded = 0;
+                self.rt_checked = false;
                 self.stream_losses = Losses::default();
                 self.last_progress = now;
                 self.last_open_error = None;
@@ -770,23 +978,30 @@ impl Slot {
         }
     }
 
-    /// Hands every available block of interleaved samples to `f`.
-    fn drain(&mut self, mut f: impl FnMut(&[f32], usize)) {
+    /// Hands everything available to `f`: blocks of interleaved samples,
+    /// and how many samples were lost after them.
+    fn drain(&mut self, mut f: impl FnMut(Chunk, usize)) {
         let Some(cap) = self.cap.as_mut() else { return };
         let (available, arrived) = cap.available();
-        if available == 0 {
-            return;
-        }
-        self.drained_at = Some(arrived);
         let ch = usize::from(cap.channels);
-        if let Ok(chunk) = cap.consumer.read_chunk(available) {
-            let (a, b) = chunk.as_slices();
-            for part in [a, b] {
-                if !part.is_empty() {
-                    f(part, ch);
+        if available > 0 {
+            self.drained_at = Some(arrived);
+            if let Ok(chunk) = cap.consumer.read_chunk(available) {
+                let (a, b) = chunk.as_slices();
+                for part in [a, b] {
+                    if !part.is_empty() {
+                        f(Chunk::Audio(part), ch);
+                    }
                 }
+                chunk.commit_all();
             }
-            chunk.commit_all();
+        }
+        // Samples are only dropped while the ring buffer is full, so they
+        // belong right after what was in it: after what was just read.
+        let dropped = cap.stats.dropped.load(Ordering::Relaxed);
+        if dropped > self.padded {
+            f(Chunk::Lost(dropped - self.padded), ch);
+            self.padded = dropped;
         }
     }
 }
@@ -803,6 +1018,9 @@ struct LtcState {
     /// Since when the signal has been gone.
     lost_since: Option<Instant>,
     rate_reported: bool,
+    /// The stream that carries the LTC is open. Without it the decoder gets
+    /// no samples and would stay on its last answer: locked.
+    stream_open: bool,
 }
 
 impl LtcState {
@@ -815,6 +1033,7 @@ impl LtcState {
             anchor: None,
             lost_since: None,
             rate_reported: false,
+            stream_open: false,
         }
     }
 
@@ -824,20 +1043,35 @@ impl LtcState {
             self.input = None;
             return;
         }
-        self.input = Some(LtcInput::new(rate, channels as u16, self.channel));
+        // The generator is still the same one: keep the rate measured so far.
+        let mut input = LtcInput::new(rate, channels as u16, self.channel);
+        if let Some(old) = &self.input {
+            input.keep_rate_from(old);
+        }
+        self.input = Some(input);
         self.rate_reported = false;
+        self.stream_open = true;
     }
 
     fn feed(&mut self, part: &[f32], snap: &mut Snapshot) {
-        let Some(input) = self.input.as_mut() else {
-            return;
-        };
-        let events = match input.push(part) {
-            Ok(e) => e,
-            Err(e) => {
+        let events = self.input.as_mut().map(|input| input.push(part));
+        self.handle(events, snap);
+    }
+
+    /// Samples were lost before the decoder: it gets silence in their place.
+    fn lost(&mut self, samples: u64, snap: &mut Snapshot) {
+        let events = self.input.as_mut().map(|input| input.skip(samples));
+        self.handle(events, snap);
+    }
+
+    fn handle(&mut self, events: Option<Result<Vec<LtcEvent>, ltc::LtcError>>, snap: &mut Snapshot) {
+        let events = match events {
+            Some(Ok(e)) => e,
+            Some(Err(e)) => {
                 snap.push_event(Level::Error, format!("LTC decoder: {e}"));
                 return;
             }
+            None => return,
         };
         for e in events {
             match e {
@@ -863,7 +1097,7 @@ impl LtcState {
     }
 
     fn locked(&self) -> bool {
-        self.input.as_ref().is_some_and(LtcInput::locked)
+        self.stream_open && self.input.as_ref().is_some_and(LtcInput::locked)
     }
 
     fn rate(&self) -> (FrameRate, bool) {
@@ -871,20 +1105,32 @@ impl LtcState {
     }
 
     /// Once per tick, after feeding: ties the decoder's position to
-    /// `stream_at`, the moment the last sample fed to it arrived.
-    fn update(&mut self, stream_at: Instant, now: Instant) {
-        let input = self.input.as_ref().filter(|i| i.locked());
-        match input {
-            Some(input) => {
+    /// `stream_at`, the moment the last sample fed to it arrived. `open`
+    /// says whether the stream that carries the LTC is open at all.
+    ///
+    /// The position is never tied to `now`: without new samples the pair
+    /// from the last tick that had some is still the right one, and the
+    /// clock runs on from it.
+    fn update(&mut self, stream_at: Option<Instant>, open: bool, now: Instant, snap: &mut Snapshot) {
+        if self.stream_open && !open {
+            if self.locked() {
+                self.rate_reported = false;
+                snap.push_event(Level::Warn, "LTC lost (its input stopped), freewheeling");
+            }
+            self.stream_open = false;
+        }
+        match (self.input.as_ref().filter(|_| self.locked()), stream_at) {
+            (Some(input), Some(at)) => {
                 self.lost_since = None;
-                if let Some(frames) = input.frames_at_sample(input.samples_decoded()) {
-                    self.anchor = Some((stream_at, frames));
+                if let Some(frames) = input.position() {
+                    self.anchor = Some((at, frames));
                 }
             }
-            None if self.anchor.is_some() => {
+            (Some(_), None) => {}
+            (None, _) if self.anchor.is_some() => {
                 self.lost_since.get_or_insert(now);
             }
-            None => {}
+            (None, _) => {}
         }
     }
 
@@ -969,7 +1215,7 @@ impl BleState {
                 Jam::Jumped(frames) => {
                     snap.push_event(Level::Warn, format!("BLE re-jammed to {tc} ({frames:+.1} frames)"));
                 }
-                Jam::Slewed => {}
+                Jam::Slewed | Jam::Ignored => {}
             },
             None => {
                 self.undecodable += 1;
@@ -1022,11 +1268,83 @@ mod tests {
         assert_eq!(l.now(t0).0, TcLock::NoSignal);
         // As if locked at 10:00:00:00 (25 fps), then lost.
         l.anchor = Some((t0, (10 * 3600 * 25) as f64));
-        l.update(t0, t0 + Duration::from_secs(1));
+        l.update(Some(t0), true, t0 + Duration::from_secs(1), &mut empty_snapshot());
         assert_eq!(l.lost_since, Some(t0 + Duration::from_secs(1)));
         let (lock, tc, _) = l.now(t0 + Duration::from_millis(2_040));
         assert_eq!(lock, TcLock::Freewheel);
         assert_eq!(tc.unwrap().to_string(), "10:00:02:01");
+    }
+
+    /// 25 fps LTC from 10:07:12:00, mono, 48 kHz.
+    fn ltc_pcm(frames: usize) -> Vec<f32> {
+        use timecode_tools::synth::{SynthConfig, generate};
+        let cfg = SynthConfig {
+            sample_rate: 48_000,
+            rate: 25.0,
+            nominal_fps: 25,
+            start_index: (10 * 3600 + 7 * 60 + 12) * 25,
+            frame_count: frames,
+            ..Default::default()
+        };
+        generate(cfg).pcm.iter().map(|&s| f32::from(s) / 32768.0).collect()
+    }
+
+    /// The stream that carries LTC stops (unplugged, stalled): the source
+    /// must go to freewheel with a running timecode, not stay locked on the
+    /// last value, and a take must be stamped with the running value.
+    #[test]
+    fn ltc_freewheels_when_its_stream_stops() {
+        let mut snap = empty_snapshot();
+        let mut l = LtcState::new(1, false);
+        l.reset(48_000, 1, &mut snap);
+        let t0 = Instant::now();
+        // 4 s of signal, the last sample of which arrives at `t0`.
+        for block in ltc_pcm(100).chunks(960) {
+            l.feed(block, &mut snap);
+        }
+        l.update(Some(t0), true, t0, &mut snap);
+        assert_eq!(l.now(t0).0, TcLock::Locked);
+        assert_eq!(l.now(t0).1.unwrap().to_string(), "10:07:16:00");
+
+        // The slot closes its stream: no samples, no arrival time.
+        let t1 = t0 + Duration::from_secs(3);
+        l.update(None, false, t1, &mut snap);
+        let (lock, tc, _) = l.now(t1);
+        assert_eq!(lock, TcLock::Freewheel);
+        assert_eq!(tc.unwrap().to_string(), "10:07:19:00", "the clock runs on");
+        assert_eq!(l.lost_since, Some(t1));
+        let lost = |snap: &Snapshot| snap.events.iter().filter(|e| e.text.starts_with("LTC lost")).count();
+        l.update(None, false, t1 + Duration::from_millis(20), &mut snap);
+        assert_eq!(lost(&snap), 1, "reported once");
+
+        // Reopened, not locked yet: still the old clock, and the rate is kept.
+        l.reset(48_000, 1, &mut snap);
+        let t2 = t0 + Duration::from_secs(5);
+        l.update(None, true, t2, &mut snap);
+        assert_eq!(l.now(t2).0, TcLock::Freewheel);
+        let (frames, rate, _) = l.frames_at(t2).unwrap();
+        assert!((frames - ((10 * 3600 + 7 * 60 + 21) * 25) as f64).abs() < 0.1, "{frames}");
+        assert_eq!(rate.label(), "25");
+    }
+
+    /// Samples lost before the decoder are replaced by silence, so the
+    /// timecode after the hole is still at the right place in the stream.
+    #[test]
+    fn lost_samples_do_not_shift_the_ltc_position() {
+        let mut snap = empty_snapshot();
+        let mut l = LtcState::new(1, false);
+        l.reset(48_000, 1, &mut snap);
+        let pcm = ltc_pcm(200);
+        // 100 ms goes missing after 3 s.
+        let (before, after) = (&pcm[..144_000], &pcm[148_800..]);
+        before.chunks(960).for_each(|b| l.feed(b, &mut snap));
+        l.lost(4_800, &mut snap);
+        after.chunks(960).for_each(|b| l.feed(b, &mut snap));
+        let t0 = Instant::now();
+        l.update(Some(t0), true, t0, &mut snap);
+        assert_eq!(l.now(t0).0, TcLock::Locked);
+        assert_eq!(l.now(t0).1.unwrap().to_string(), "10:07:20:00");
+        assert!(!snap.events.iter().any(|e| e.text.contains("jumped")), "{:?}", snap.events);
     }
 
     #[test]
@@ -1058,8 +1376,9 @@ mod tests {
             rec_dirs: vec![dir.join("a"), dir.join("b")],
             format: SampleFormat::Float32,
             ble: None,
+            notes: Vec::new(),
         };
-        let mut engine = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot()).unwrap();
+        let mut engine = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot(), None).unwrap();
         let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
         sleep(1500);
         engine.command(Command::ToggleRecord);

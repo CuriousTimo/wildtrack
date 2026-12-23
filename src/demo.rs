@@ -93,6 +93,7 @@ impl Demo {
                 ],
             },
             mic_in: MicInStatus { device: "RK809 mic in".into(), sample_rate: SAMPLE_RATE, open: true },
+            audio_in: MicInStatus { device: "DJI receiver".into(), sample_rate: SAMPLE_RATE, open: true },
             ble_link: BleLink { connected: true, rssi_dbm: Some(-61) },
             destinations: vec![DestStatus {
                 path: "/recordings".into(),
@@ -101,6 +102,7 @@ impl Demo {
                 note: String::new(),
             }],
             events: VecDeque::new(),
+            events_total: 0,
             demo: true,
             stalled: false,
         };
@@ -337,6 +339,7 @@ impl Source for Demo {
             Command::ToggleRecord => self.toggle_record(),
             Command::Mark => self.mark(),
             Command::SimulateFault(f) => self.toggle_fault(f),
+            Command::TerminalLost => {}
         }
     }
 }

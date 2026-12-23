@@ -14,6 +14,10 @@ use crate::state::{DjiStatus, TxStatus};
 
 /// Wait this long before asking again when a receiver is still in mono.
 const STEREO_RETRY: Duration = Duration::from_secs(3);
+/// After this many requests without effect it is reported once, and asked
+/// again only now and then.
+const STEREO_TRIES: u32 = 5;
+const STEREO_RETRY_SLOW: Duration = Duration::from_secs(30);
 
 /// The part of the USB layer [`DjiControl`] needs; faked in tests.
 pub trait Bus {
@@ -48,15 +52,33 @@ impl Bus for DeviceManager {
 pub enum DjiEvent {
     Attached(String),
     Detached(String),
-    StereoApplied(String),
-    StereoFailed { id: String, error: String },
+    /// Stereo was asked for; whether it took effect is not known yet.
+    StereoRequested(String),
+    /// The receiver now reports Stereo after it was asked to.
+    StereoConfirmed(String),
+    /// The request could not be sent.
+    StereoFailed {
+        id: String,
+        error: String,
+    },
+    /// Asked several times; the receiver still reports Mono.
+    StereoIgnored(String),
     PermissionDenied,
+}
+
+/// The Stereo requests made to one receiver since it was attached.
+#[derive(Default)]
+struct Asked {
+    last: Option<Instant>,
+    tries: u32,
+    /// The last request failed with this error (reported once).
+    error: Option<String>,
 }
 
 pub struct DjiControl<B: Bus> {
     bus: B,
-    /// Tracked receivers and when Stereo was last requested for each.
-    known: HashMap<String, Option<Instant>>,
+    /// Tracked receivers and the Stereo requests made to each.
+    known: HashMap<String, Asked>,
     permission_reported: bool,
 }
 
@@ -96,22 +118,43 @@ impl<B: Bus> DjiControl<B> {
 
         let mut statuses = Vec::new();
         for id in ids {
-            let last_try = self.known.entry(id.clone()).or_insert_with(|| {
+            let asked = self.known.entry(id.clone()).or_insert_with(|| {
                 events.push(DjiEvent::Attached(id.clone()));
-                None
+                Asked::default()
             });
             let Some(status) = self.bus.status(&id) else {
                 continue;
             };
 
-            let mono = status.connected && status.settings.get("stereo").is_some_and(|v| v == "mono");
-            let due = last_try.is_none_or(|t| now.duration_since(t) >= STEREO_RETRY);
-            if mono && due {
-                *last_try = Some(now);
-                events.push(match self.bus.set_stereo(&id) {
-                    Ok(()) => DjiEvent::StereoApplied(id.clone()),
-                    Err(error) => DjiEvent::StereoFailed { id: id.clone(), error },
-                });
+            let mode = status.settings.get("stereo").filter(|_| status.connected);
+            if mode.is_some_and(|v| v == "stereo") {
+                if asked.tries > 0 {
+                    events.push(DjiEvent::StereoConfirmed(id.clone()));
+                }
+                *asked = Asked::default();
+            }
+            let wait = if asked.tries < STEREO_TRIES { STEREO_RETRY } else { STEREO_RETRY_SLOW };
+            let due = asked.last.is_none_or(|t| now.duration_since(t) >= wait);
+            if mode.is_some_and(|v| v == "mono") && due {
+                asked.last = Some(now);
+                asked.tries += 1;
+                match self.bus.set_stereo(&id) {
+                    Ok(()) => {
+                        asked.error = None;
+                        if asked.tries == 1 {
+                            events.push(DjiEvent::StereoRequested(id.clone()));
+                        }
+                    }
+                    // The same error again is not news.
+                    Err(error) if asked.error.as_ref() != Some(&error) => {
+                        asked.error = Some(error.clone());
+                        events.push(DjiEvent::StereoFailed { id: id.clone(), error });
+                    }
+                    Err(_) => {}
+                }
+                if asked.tries == STEREO_TRIES {
+                    events.push(DjiEvent::StereoIgnored(id.clone()));
+                }
             }
             statuses.push((id, status));
         }
@@ -135,8 +178,17 @@ pub fn to_ui(status: &DeviceStatus) -> DjiStatus {
         },
         None => TxStatus { name: String::new(), battery_pct: None, link: false },
     });
+    // Without a connection the rest is what the receiver said last, not now.
+    if !status.connected {
+        return DjiStatus {
+            connected: false,
+            stereo: false,
+            gain_db: None,
+            tx: std::array::from_fn(|_| TxStatus { name: String::new(), battery_pct: None, link: false }),
+        };
+    }
     DjiStatus {
-        connected: status.connected,
+        connected: true,
         stereo: status.settings.get("stereo").is_some_and(|v| v == "stereo"),
         gain_db: status.gain_dial,
         tx,
@@ -199,10 +251,12 @@ mod tests {
         let t0 = Instant::now();
         bus.plug("rx1", "mono");
         let (events, statuses) = ctl.poll(t0);
-        assert_eq!(events, [DjiEvent::Attached("rx1".into()), DjiEvent::StereoApplied("rx1".into())]);
+        assert_eq!(events, [DjiEvent::Attached("rx1".into()), DjiEvent::StereoRequested("rx1".into())]);
         assert_eq!(statuses.len(), 1);
+        // Confirmed only once the receiver itself says Stereo.
         let (events, _) = ctl.poll(t0 + Duration::from_secs(10));
-        assert!(events.is_empty());
+        assert_eq!(events, [DjiEvent::StereoConfirmed("rx1".into())]);
+        assert!(ctl.poll(t0 + Duration::from_secs(20)).0.is_empty());
         assert_eq!(bus.set_calls.borrow().len(), 1);
     }
 
@@ -226,8 +280,16 @@ mod tests {
         ctl.poll(t0);
         ctl.poll(t0 + Duration::from_secs(1)); // too soon
         assert_eq!(bus.set_calls.borrow().len(), 1);
-        ctl.poll(t0 + STEREO_RETRY);
+        let (events, _) = ctl.poll(t0 + STEREO_RETRY);
         assert_eq!(bus.set_calls.borrow().len(), 2);
+        assert!(events.is_empty(), "asked again without saying so again");
+        // After a few tries it is reported once and asked far less often.
+        let mut events = Vec::new();
+        for i in 2..40 {
+            events.extend(ctl.poll(t0 + STEREO_RETRY * i).0);
+        }
+        assert_eq!(events, [DjiEvent::StereoIgnored("rx1".into())]);
+        assert!(bus.set_calls.borrow().len() < 12, "{} requests", bus.set_calls.borrow().len());
     }
 
     #[test]
@@ -242,7 +304,7 @@ mod tests {
         assert_eq!(events, [DjiEvent::Detached("rx1".into())]);
         bus.plug("rx1", "mono"); // e.g. reset to mono meanwhile
         let (events, _) = ctl.poll(t0 + Duration::from_secs(1));
-        assert_eq!(events, [DjiEvent::Attached("rx1".into()), DjiEvent::StereoApplied("rx1".into())]);
+        assert_eq!(events, [DjiEvent::Attached("rx1".into()), DjiEvent::StereoRequested("rx1".into())]);
     }
 
     #[test]
@@ -275,6 +337,10 @@ mod tests {
         assert_eq!(ui.gain_db, Some(-6));
         assert_eq!((ui.tx[0].name.as_str(), ui.tx[0].battery_pct, ui.tx[0].link), ("DJI Mic 2", Some(100), true));
         assert_eq!((ui.tx[1].name.as_str(), ui.tx[1].link), ("", false));
+        // What a receiver said before it went quiet is not shown as current.
+        st.connected = false;
+        let ui = to_ui(&st);
+        assert!(!ui.connected && !ui.stereo && !ui.tx[0].link && ui.gain_db.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod commands;
 mod demo;
 mod dji;
 mod engine;
+mod eventlog;
 mod live;
 mod ltc;
 mod ltc_file;
@@ -16,31 +17,37 @@ mod timecode;
 mod tui;
 
 use std::error::Error;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use crate::capture::CaptureConfig;
+use crate::state::{Command, Level, Source};
 
 /// Wildtrack: multi-channel field recorder with LTC and BLE timecode.
+// The options below belong to the recorder itself: with a subcommand they
+// would be silently ignored, so that combination is refused.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Run the terminal UI with simulated devices (no hardware needed).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["audio_device", "ltc_device", "ltc_channel", "buffer", "ble", "ble_device", "ble_layout", "log"])]
     demo: bool,
 
-    /// Main audio input, part of its name (the DJI receiver); default input if omitted.
+    /// Main audio input: its id or part of its name (see `wildtrack devices`);
+    /// the default input if omitted.
     #[arg(long)]
     audio_device: Option<String>,
 
-    /// Separate input carrying LTC (e.g. the RK809 mic in), part of its name.
+    /// Separate input carrying LTC (e.g. the RK809 mic in): its id or part of its name.
     #[arg(long)]
     ltc_device: Option<String>,
 
     /// One-based LTC channel (of --ltc-device, or of the main input without it).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
     ltc_channel: Option<u8>,
 
     /// Fixed audio buffer size in frames (e.g. 128).
@@ -70,6 +77,11 @@ struct Cli {
     #[arg(long, value_parser = ble_tc::Layout::parse)]
     ble_layout: Option<ble_tc::Layout>,
 
+    /// File that gets every event, with date and time
+    /// [default: ~/.local/state/wildtrack/events.log].
+    #[arg(long)]
+    log: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -96,7 +108,7 @@ enum Cmd {
         #[arg(short, long)]
         seconds: Option<u64>,
         /// Decode LTC live from this one-based channel.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
         ltc: Option<u8>,
     },
     /// Explore BLE devices (for capturing the UltraSync BLUE protocol).
@@ -115,7 +127,7 @@ enum Cmd {
         /// WAV file to read.
         file: PathBuf,
         /// One-based channel that carries the LTC.
-        #[arg(short, long, default_value_t = 1)]
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..))]
         channel: u8,
         /// Print every decoded frame.
         #[arg(short, long)]
@@ -166,31 +178,79 @@ fn main() -> ExitCode {
         Some(Cmd::Ltc { file, channel, frames }) => ltc_file::analyze(&file, channel)
             .map(|report| ltc_file::print(&report, &file, frames))
             .map_err(|e| format!("{}: {e}", file.display()).into()),
-        None if cli.demo => tui::run(&mut demo::Demo::new()).map(|()| true).map_err(Into::into),
-        None => {
-            let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
-            let config = live::LiveConfig {
-                audio: CaptureConfig { device: cli.audio_device, buffer_frames: cli.buffer, ..Default::default() },
-                ltc_device: cli.ltc_device,
-                ltc_channel,
-                rec_dirs: cli.rec_dirs,
-                format: cli.format,
-                ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some())
-                    .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
-            };
-            // The recorder runs on its own thread; the UI only watches it.
-            engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot())
-                .and_then(|mut engine| tui::run(&mut engine))
-                .map(|()| true)
-                .map_err(Into::into)
-        }
+        None if cli.demo => tui::Signals::install()
+            .and_then(|signals| tui::run(&mut demo::Demo::new(), &signals))
+            .map(|_| true)
+            .map_err(Into::into),
+        None => record(cli),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            eprintln!("wildtrack: {e}");
+            // Not `eprintln!`: it panics when the terminal is gone.
+            let _ = writeln!(std::io::stderr(), "wildtrack: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// The recorder with its screen.
+fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
+    let signals = tui::Signals::install()?;
+    // The event log is a help, not a condition: without it the recorder still runs.
+    let mut notes = Vec::new();
+    let log = match cli.log.or_else(eventlog::default_path) {
+        Some(path) => match eventlog::EventLog::open(&path) {
+            Ok(log) => {
+                notes.push((Level::Info, format!("Events are also written to {}", path.display())));
+                Some(log)
+            }
+            Err(e) => {
+                notes.push((Level::Warn, format!("No event log ({}: {e})", path.display())));
+                None
+            }
+        },
+        None => None,
+    };
+    let ltc_channel = cli.ltc_channel.or(cli.ltc_device.as_ref().map(|_| 1));
+    let config = live::LiveConfig {
+        audio: CaptureConfig { device: cli.audio_device, buffer_frames: cli.buffer, ..Default::default() },
+        ltc_device: cli.ltc_device,
+        ltc_channel,
+        rec_dirs: cli.rec_dirs,
+        format: cli.format,
+        ble: (cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some())
+            .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
+        notes,
+    };
+    // The recorder runs on its own thread; the screen only watches it.
+    let mut engine = engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)?;
+    match tui::run(&mut engine, &signals) {
+        Ok(tui::Exit::Quit) => Ok(true),
+        // The screen is gone (SSH closed, terminal error); a take is not.
+        Ok(tui::Exit::TerminalLost) => {
+            finish_without_screen(&mut engine, &signals);
+            Ok(true)
+        }
+        Err(e) => {
+            finish_without_screen(&mut engine, &signals);
+            Err(e.into())
+        }
+    }
+    // Dropping the engine here ends a running take and finishes its files.
+}
+
+/// Keeps a running take going after the screen was lost, until the take
+/// ends by itself or the program is told to stop (`pkill wildtrack`).
+fn finish_without_screen(engine: &mut engine::Engine, signals: &tui::Signals) {
+    engine.command(Command::TerminalLost);
+    loop {
+        let snap = engine.snapshot();
+        let busy = snap.recording.is_some() || snap.rec_waiting;
+        if !busy || snap.stalled || signals.quit.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

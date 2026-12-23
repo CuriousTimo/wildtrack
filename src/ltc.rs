@@ -18,8 +18,14 @@ pub use timecode_tools::ltc::LtcError;
 
 use crate::timecode::{FrameRate, Timecode};
 
-/// Seconds of continuous frames needed before the real rate is trusted.
-const RATE_MEASURE_SECS: u64 = 2;
+/// The real rate is measured over segments of this length, and is the
+/// median of the last few. Samples lost before the decoder (an xrun) make
+/// one segment read fast; a median over several is not moved by that.
+const RATE_SEGMENT_SECS: f64 = 0.5;
+const RATE_SEGMENTS_NEEDED: usize = 3;
+const RATE_SEGMENTS_KEPT: usize = 5;
+/// Two jumps within this time mean the decoder is on the wrong rate.
+const JUMP_CHAIN_SECS: u64 = 2;
 
 /// One decoded LTC frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +38,8 @@ pub struct LtcFrame {
     /// `rate` is a guess: LTC looks the same at 24 and 23.976 (and at 30 and
     /// 29.97), and this input has not been measured long enough yet.
     pub rate_assumed: bool,
+    /// `rate` was measured before the last loss or jump and not again since.
+    pub rate_remembered: bool,
     /// Zero-based per-channel sample index of the frame's final edge, i.e.
     /// where the next frame begins.
     pub end_sample: u64,
@@ -50,26 +58,53 @@ pub enum LtcEvent {
 
 pub struct LtcInput {
     rx: LtcReceiver,
+    channel: u8,
     sample_rate: u32,
     channels: u16,
     samples_in: u64,
+    /// `samples_in` when `rx` was built; its sample counter starts there.
+    base: u64,
     meter: RateMeter,
     /// Last measured rate, kept across losses and jumps: the meter restarts
     /// there, but the generator's rate rarely changes.
     measured: Option<(DecodedRate, FrameRate)>,
+    /// The last frame: (index, sample where the next one begins, rate).
+    last: Option<(i64, u64, FrameRate)>,
+    last_jump_at: Option<u64>,
 }
 
 impl LtcInput {
     /// `channel` is one-based within the interleaved stream.
     pub fn new(sample_rate: u32, channels: u16, channel: u8) -> Self {
         Self {
-            rx: LtcReceiver::new(ReceiverOptions { channel: Some(channel), ..Default::default() }),
+            rx: receiver(channel),
+            channel,
             sample_rate,
             channels,
             samples_in: 0,
+            base: 0,
             meter: RateMeter::default(),
             measured: None,
+            last: None,
+            last_jump_at: None,
         }
+    }
+
+    /// Carries the measured rate over from the input this one replaces
+    /// (the stream was reopened; the generator is still the same).
+    pub fn keep_rate_from(&mut self, old: &LtcInput) {
+        self.measured = old.measured;
+    }
+
+    /// Starts over with a fresh decoder. The decoder only ever raises its
+    /// frame rate, so after 25 fps it would read 24 fps as 25 with a jump
+    /// every second.
+    fn rebuild(&mut self) {
+        self.rx = receiver(self.channel);
+        self.base = self.samples_in;
+        self.meter.reset();
+        self.last = None;
+        self.last_jump_at = None;
     }
 
     /// Feeds the next block of interleaved samples (-1..1).
@@ -85,6 +120,7 @@ impl LtcInput {
         self.samples_in += (interleaved.len() / self.channels as usize) as u64;
 
         let mut out = Vec::with_capacity(events.len());
+        let mut rebuild = false;
         for e in events {
             match e {
                 ReceiverEvent::Lock(_) => out.push(LtcEvent::Locked),
@@ -101,12 +137,37 @@ impl LtcInput {
                     if let Some(f) = self.frame(&timecode) {
                         out.push(LtcEvent::Jump(f));
                     }
+                    let chain = u64::from(self.sample_rate) * JUMP_CHAIN_SECS;
+                    if self.last_jump_at.is_some_and(|at| self.samples_in - at < chain) {
+                        out.push(LtcEvent::Lost);
+                        rebuild = true;
+                    }
+                    self.last_jump_at = Some(self.samples_in);
                 }
                 ReceiverEvent::Lost => {
-                    self.meter.reset();
                     out.push(LtcEvent::Lost);
+                    rebuild = true;
                 }
             }
+        }
+        if rebuild {
+            self.rebuild();
+        }
+        Ok(out)
+    }
+
+    /// Feeds silence for samples that were lost before they got here, so
+    /// the positions of everything after it stay right.
+    pub fn skip(&mut self, samples: u64) -> Result<Vec<LtcEvent>, LtcError> {
+        let ch = usize::from(self.channels);
+        let zeros = [0.0f32; 4096];
+        let piece = zeros.len() / ch * ch;
+        let mut left = samples as usize / ch * ch;
+        let mut out = Vec::new();
+        while left > 0 && piece > 0 {
+            let n = left.min(piece);
+            out.extend(self.push(&zeros[..n])?);
+            left -= n;
         }
         Ok(out)
     }
@@ -116,6 +177,7 @@ impl LtcInput {
     }
 
     /// Samples per channel fed so far: the current position of the stream.
+    #[cfg(test)]
     pub fn samples_decoded(&self) -> u64 {
         self.samples_in
     }
@@ -127,8 +189,26 @@ impl LtcInput {
         (20.0 * peak.log10()) as f32
     }
 
+    /// The position now, after the last sample fed, as fractional frames
+    /// since midnight. Normally from the fit over the last seconds. Right
+    /// after a lock or a jump the fit is missing or still mixes old and new
+    /// frames; then the last frame itself gives the position.
+    pub fn position(&self) -> Option<f64> {
+        let fit = self.frames_at_sample(self.samples_in);
+        let direct = self.last.and_then(|(index, next_frame_at, rate)| {
+            let since = self.samples_in.saturating_sub(next_frame_at) as f64 / f64::from(self.sample_rate);
+            // Only while frames keep coming.
+            (since * rate.fps() < 2.0).then(|| (index + 1) as f64 + since * rate.fps())
+        });
+        match (fit, direct) {
+            (Some(fit), Some(direct)) if (fit - direct).abs() <= 0.5 => Some(fit),
+            (_, Some(direct)) => Some(direct),
+            (fit, None) => fit,
+        }
+    }
+
     /// Timecode position at a sample of this stream, as fractional frames
-    /// since midnight. This is what a recording start is stamped with.
+    /// since midnight.
     pub fn frames_at_sample(&self, sample: u64) -> Option<f64> {
         self.rx.frames_at(self.sample_ns(sample))
     }
@@ -139,23 +219,31 @@ impl LtcInput {
 
     fn frame(&mut self, tc: &Decoded) -> Option<LtcFrame> {
         let decoded = tc.frame_rate?;
-        let end_sample = tc.sample_index?.saturating_sub(1);
-        self.meter.observe(end_sample, tc.frame_index()?);
-        let real = self.meter.fps(self.sample_rate);
+        let end_sample = (self.base + tc.sample_index?).saturating_sub(1);
+        let index = tc.frame_index()?;
+        self.meter.observe(end_sample, index, self.sample_rate);
+        let real = self.meter.fps();
         if real.is_some() {
             self.measured = Some((decoded, refine(decoded, real)));
         }
         let known = self.measured.filter(|(d, _)| *d == decoded).map(|(_, rate)| rate);
         let ambiguous = matches!(decoded, DecodedRate::Fps24 | DecodedRate::Fps30);
+        let rate = known.unwrap_or_else(|| refine(decoded, None));
+        self.last = Some((index, end_sample, rate));
         Some(LtcFrame {
             timecode: to_timecode(tc.label),
             drop_frame: tc.label.drop_frame,
-            rate: known.unwrap_or_else(|| refine(decoded, None)),
+            rate,
             rate_confirmed: real.is_some(),
             rate_assumed: ambiguous && known.is_none(),
+            rate_remembered: ambiguous && known.is_some() && real.is_none(),
             end_sample,
         })
     }
+}
+
+fn receiver(channel: u8) -> LtcReceiver {
+    LtcReceiver::new(ReceiverOptions { channel: Some(channel), ..Default::default() })
 }
 
 /// Brings a freewheeled position past midnight back into the day.
@@ -190,11 +278,14 @@ fn refine(decoded: DecodedRate, real: Option<f64>) -> FrameRate {
     }
 }
 
-/// Measures real fps between the first and latest frame of a continuous run.
+/// Measures the real frame rate of a continuous run, segment by segment.
 #[derive(Default)]
 struct RateMeter {
-    first: Option<(u64, i64)>,
+    /// Start of the current segment: (sample, frame index).
+    start: Option<(u64, i64)>,
     last: Option<(u64, i64)>,
+    /// Rates of the last finished segments.
+    recent: std::collections::VecDeque<f64>,
 }
 
 impl RateMeter {
@@ -202,20 +293,32 @@ impl RateMeter {
         *self = Self::default();
     }
 
-    fn observe(&mut self, sample: u64, index: i64) {
+    fn observe(&mut self, sample: u64, index: i64, sample_rate: u32) {
         // Midnight wrap or reordering restarts the measurement.
         if self.last.is_some_and(|(s, i)| sample <= s || index <= i) {
             self.reset();
         }
-        self.first.get_or_insert((sample, index));
         self.last = Some((sample, index));
+        let (s0, i0) = *self.start.get_or_insert((sample, index));
+        let span = sample - s0;
+        if span as f64 >= RATE_SEGMENT_SECS * f64::from(sample_rate) {
+            self.recent.push_back((index - i0) as f64 * f64::from(sample_rate) / span as f64);
+            if self.recent.len() > RATE_SEGMENTS_KEPT {
+                self.recent.pop_front();
+            }
+            self.start = Some((sample, index));
+        }
     }
 
-    fn fps(&self, sample_rate: u32) -> Option<f64> {
-        let ((s0, i0), (s1, i1)) = (self.first?, self.last?);
-        let span = s1 - s0;
-        (span >= RATE_MEASURE_SECS * u64::from(sample_rate))
-            .then(|| (i1 - i0) as f64 * f64::from(sample_rate) / span as f64)
+    /// The median of the recent segments, once there are enough.
+    fn fps(&self) -> Option<f64> {
+        if self.recent.len() < RATE_SEGMENTS_NEEDED {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
     }
 }
 
@@ -274,6 +377,47 @@ mod tests {
         let again = frames(&run(&pcm));
         assert!(!again[0].rate_confirmed && !again[0].rate_assumed);
         assert_eq!(again[0].rate, FrameRate { num: 24_000, den: 1001 });
+    }
+
+    #[test]
+    fn lost_samples_do_not_flip_the_rate() {
+        // 23.976 with 20 ms of audio missing after 1 s and again after 5 s,
+        // as after an xrun: less than half a frame, so no jump is seen.
+        let mut pcm = to_f32(&generate(synth(24_000.0 / 1001.0, 24, false, 240)).pcm);
+        pcm.drain(SR as usize * 5..SR as usize * 5 + 960);
+        pcm.drain(SR as usize..SR as usize + 960);
+        let (_, events) = decode(&pcm, 256);
+        let confirmed: Vec<_> = frames(&events).into_iter().filter(|f| f.rate_confirmed).collect();
+        assert!(confirmed.len() > 150, "{} confirmed frames", confirmed.len());
+        assert!(confirmed.iter().all(|f| f.rate.label() == "23.976"));
+        assert!(!events.iter().any(|e| matches!(e, LtcEvent::Jump(_) | LtcEvent::Lost)));
+    }
+
+    #[test]
+    fn follows_a_generator_that_lowers_its_rate() {
+        // 25 fps, a pause, then 24 fps: the decoder alone would stay on 25.
+        let mut pcm = to_f32(&generate(synth(25.0, 25, false, 100)).pcm);
+        pcm.extend(vec![0.0; SR as usize]);
+        pcm.extend(to_f32(&generate(synth(24.0, 24, false, 120)).pcm));
+        let (input, events) = decode(&pcm, 256);
+        let f = *frames(&events).last().unwrap();
+        assert_eq!(f.rate.label(), "24");
+        assert!(f.rate_confirmed && input.locked());
+        let jumps = events.iter().filter(|e| matches!(e, LtcEvent::Jump(_))).count();
+        assert_eq!(jumps, 0, "no jump every second");
+    }
+
+    #[test]
+    fn position_is_right_straight_after_a_small_jump() {
+        // A +3 frame jump leaves the fit without an answer for seconds.
+        let at = (10 * 3600 + 7 * 60 + 12) * 25 + 53;
+        let cfg = SynthConfig { relocates: vec![(50, at)], ..synth(25.0, 25, false, 62) };
+        let (input, events) = decode(&to_f32(&generate(cfg).pcm), 256);
+        let f = *frames(&events).last().unwrap();
+        let expected = (f.timecode.to_frames(25) + 1) as f64
+            + (input.samples_decoded() - f.end_sample) as f64 * 25.0 / f64::from(SR);
+        let position = input.position().expect("no position");
+        assert!((position - expected).abs() < 0.05, "{position} vs {expected}");
     }
 
     fn last_rate(rate: f64, nominal: u32, drop: bool) -> LtcFrame {

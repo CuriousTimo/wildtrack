@@ -32,10 +32,14 @@ pub struct Snapshot {
     pub ltc_ble_offset_ms: Option<f32>,
     pub dji: DjiStatus,
     pub mic_in: MicInStatus,
+    /// The main audio input: what is recorded.
+    pub audio_in: MicInStatus,
     pub ble_link: BleLink,
     /// Recording destinations (one per `--rec-dir`).
     pub destinations: Vec<DestStatus>,
     pub events: VecDeque<Event>,
+    /// Events pushed so far, including those no longer in `events`.
+    pub events_total: u64,
     pub demo: bool,
     /// The recorder has not reported for a while: everything here is old.
     /// Set by the engine's handle, never by the recorder itself.
@@ -121,6 +125,9 @@ pub enum DestState {
     /// Writable, not recording.
     Ready,
     Recording,
+    /// Recording, but the drive has not taken data for a while; the audio
+    /// waits in a queue.
+    Stalled,
     /// Failed during this take; the take continues on the others.
     Failed,
     /// Not writable (missing, full or unmounted).
@@ -133,7 +140,8 @@ pub struct DestStatus {
     /// Remaining recording time at the current format.
     pub free_secs: Option<u64>,
     pub state: DestState,
-    /// Why it is unavailable, e.g. "not mounted"; empty otherwise.
+    /// Why it is unavailable, e.g. "not mounted"; otherwise a limit worth
+    /// showing ("FAT32": 4 GiB per take) or empty.
     pub note: String,
 }
 
@@ -171,6 +179,7 @@ impl Snapshot {
             self.events.pop_front();
         }
         self.events.push_back(Event { at: chrono::Local::now().time(), level, text: text.into() });
+        self.events_total += 1;
     }
 }
 
@@ -179,6 +188,8 @@ impl Snapshot {
 pub enum Command {
     ToggleRecord,
     Mark,
+    /// The screen this program was started from is gone.
+    TerminalLost,
     /// Demo only: simulate a device dropping out / coming back.
     SimulateFault(Fault),
 }
@@ -193,6 +204,9 @@ pub enum Fault {
 pub trait Source {
     fn snapshot(&mut self) -> &Snapshot;
     fn command(&mut self, cmd: Command);
+    /// Called once before the program ends: finish what is being written.
+    /// May take a few seconds, never much longer.
+    fn finish(&mut self) {}
 }
 
 #[cfg(test)]
@@ -233,9 +247,11 @@ mod tests {
                 ],
             },
             mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
+            audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
             ble_link: BleLink { connected: false, rssi_dbm: None },
             destinations: Vec::new(),
             events: VecDeque::new(),
+            events_total: 0,
             demo: true,
             stalled: false,
         }

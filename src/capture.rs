@@ -1,13 +1,17 @@
 //! Audio capture through `cpal` into a lock-free ring buffer.
 //!
-//! The data callback runs on the audio thread (with real-time priority via
-//! cpal's `realtime` feature). It only converts samples to `f32`, writes them
-//! into an `rtrb` SPSC ring buffer and bumps atomic counters: no allocation,
-//! no locks, no I/O, no logging. Everything else happens on the reader side.
+//! The data callback runs on the audio thread. It only converts samples to
+//! `f32`, writes them into an `rtrb` SPSC ring buffer and bumps atomic
+//! counters: no allocation, no locks, no I/O, no logging. Everything else
+//! happens on the reader side.
+//!
+//! On Linux the callback's first run asks for real-time scheduling
+//! (SCHED_FIFO) itself: cpal's `realtime` feature does nothing there. Core
+//! Audio's thread is real-time already.
 
 use std::error::Error;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -47,13 +51,44 @@ pub struct Stats {
     /// Stream errors reported by the backend.
     pub errors: AtomicU64,
     pub callbacks: AtomicU64,
-    /// When the last block arrived, in ns after [`Capture::epoch`]; written
-    /// after the block is in the ring buffer.
+    /// Whether the audio thread runs with real-time priority: [`RT_PENDING`]
+    /// before its first callback, then 0 for yes or the OS error number.
+    pub realtime: AtomicI32,
+    /// When the last block arrived, in ns after [`Capture::epoch`].
     last_block_ns: AtomicU64,
+    /// Odd while a block is going into the ring buffer, so a reader can tell
+    /// that the buffer's fill and `last_block_ns` belong together.
+    writing: AtomicU64,
+}
+
+pub const RT_PENDING: i32 = -1;
+/// SCHED_FIFO priority of the audio thread: above everything ordinary, below
+/// the kernel's own real-time threads. `pi-setup.sh` allows up to 95.
+#[cfg(target_os = "linux")]
+const RT_PRIORITY: i32 = 70;
+
+/// Asks for real-time scheduling for the calling thread. Returns 0 or the
+/// OS error number. One system call, made once per stream.
+#[cfg(target_os = "linux")]
+fn make_realtime() -> i32 {
+    // SAFETY: `sched_param` is plain data, and the call only reads it and
+    // changes the scheduling of the calling thread.
+    unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = RT_PRIORITY;
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_realtime() -> i32 {
+    0
 }
 
 pub struct Capture {
     pub device_name: String,
+    /// The backend's own id of the device, e.g. `hw:CARD=Device,DEV=0`.
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: u16,
     pub format: SampleFormat,
@@ -78,12 +113,17 @@ impl Capture {
     /// read in the same tick differ by up to a block; this tells how much.
     pub fn available(&self) -> (usize, Instant) {
         loop {
-            let before = self.stats.last_block_ns.load(Ordering::Acquire);
-            let slots = self.consumer.slots();
-            // Retry when a block came in between; callbacks are ms apart.
-            if self.stats.last_block_ns.load(Ordering::Acquire) == before {
-                return (slots, self.epoch + Duration::from_nanos(before));
+            let before = self.stats.writing.load(Ordering::Acquire);
+            if before.is_multiple_of(2) {
+                let slots = self.consumer.slots();
+                let at = self.stats.last_block_ns.load(Ordering::Acquire);
+                // Unchanged: no block came in between the two reads.
+                if self.stats.writing.load(Ordering::Acquire) == before {
+                    return (slots, self.epoch + Duration::from_nanos(at));
+                }
             }
+            // A block takes microseconds to go in.
+            std::thread::yield_now();
         }
     }
 }
@@ -91,6 +131,8 @@ impl Capture {
 /// One input device as `wildtrack devices` lists it.
 pub struct InputInfo {
     pub name: String,
+    /// What `--audio-device` can name exactly, e.g. `hw:CARD=Device,DEV=0`.
+    pub id: String,
     pub is_default: bool,
     pub default_config: Option<String>,
     pub configs: Vec<String>,
@@ -122,7 +164,8 @@ pub fn list_inputs() -> Result<Vec<InputInfo>, Box<dyn Error>> {
                 .collect()
             })
             .unwrap_or_default();
-        out.push(InputInfo { is_default: default_name.as_deref() == Some(&name), name, default_config, configs });
+        let (is_default, id) = (default_name.as_deref() == Some(&name), device_id(&device));
+        out.push(InputInfo { is_default, name, id, default_config, configs });
     }
     Ok(out)
 }
@@ -145,16 +188,36 @@ fn format_rank(f: SampleFormat) -> u8 {
     }
 }
 
+fn device_id(device: &cpal::Device) -> String {
+    device.id().map(|id| id.id().to_string()).unwrap_or_default()
+}
+
+/// Which of `devices` (name, id) the user means by `wanted`: the device
+/// with exactly that id, else the first whose id starts with it, else the
+/// first whose name contains it. On ALSA every PCM of a card (`hw:`,
+/// `plughw:`, `sysdefault:`, …) has the same name; only the id tells them
+/// apart.
+fn pick_device(devices: &[(String, String)], wanted: &str) -> Option<usize> {
+    let by = |f: &dyn Fn(&(String, String)) -> bool| devices.iter().position(f);
+    by(&|(_, id)| id == wanted)
+        .or_else(|| by(&|(_, id)| id.starts_with(wanted)))
+        .or_else(|| by(&|(name, _)| name.contains(wanted)))
+}
+
 pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
     let host = cpal::default_host();
     let device = match &cfg.device {
         None => host.default_input_device().ok_or("no default input device")?,
-        Some(part) => host
-            .input_devices()?
-            .find(|d| d.to_string().contains(part.as_str()))
-            .ok_or_else(|| format!("no input device matching \"{part}\" (see `wildtrack devices`)"))?,
+        Some(wanted) => {
+            let mut devices: Vec<cpal::Device> = host.input_devices()?.collect();
+            let names: Vec<_> = devices.iter().map(|d| (d.to_string(), device_id(d))).collect();
+            let i = pick_device(&names, wanted)
+                .ok_or_else(|| format!("no input device matching \"{wanted}\" (see `wildtrack devices`)"))?;
+            devices.swap_remove(i)
+        }
     };
     let device_name = device.to_string();
+    let device_id = device_id(&device);
     let channels = match cfg.channels {
         Some(c) => c,
         None => device.default_input_config()?.channels(),
@@ -201,6 +264,7 @@ pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
 
     Ok(Capture {
         device_name,
+        device_id,
         sample_rate: rate,
         channels,
         format,
@@ -244,11 +308,21 @@ struct Writer {
     sample_rate: u32,
     expected_next: Option<StreamInstant>,
     epoch: Instant,
+    asked_realtime: bool,
 }
 
 impl Writer {
     fn new(producer: rtrb::Producer<f32>, stats: Arc<Stats>, channels: u16, sample_rate: u32, epoch: Instant) -> Self {
-        Self { producer, stats, channels: channels as usize, sample_rate, expected_next: None, epoch }
+        stats.realtime.store(RT_PENDING, Ordering::Relaxed);
+        Self {
+            producer,
+            stats,
+            channels: channels as usize,
+            sample_rate,
+            expected_next: None,
+            epoch,
+            asked_realtime: false,
+        }
     }
 
     fn write<T>(&mut self, data: &[T], capture: StreamInstant)
@@ -256,6 +330,10 @@ impl Writer {
         T: Sample,
         f32: FromSample<T>,
     {
+        if !self.asked_realtime {
+            self.asked_realtime = true;
+            self.stats.realtime.store(make_realtime(), Ordering::Relaxed);
+        }
         let frames = data.len() / self.channels;
         let block = Duration::from_nanos(frames as u64 * 1_000_000_000 / u64::from(self.sample_rate));
 
@@ -271,6 +349,7 @@ impl Writer {
 
         // Write whole frames only; whatever does not fit is counted as dropped.
         let fit = self.producer.slots().min(frames * self.channels) / self.channels * self.channels;
+        self.stats.writing.fetch_add(1, Ordering::AcqRel);
         if let Ok(chunk) = self.producer.write_chunk_uninit(fit) {
             chunk.fill_from_iter(data[..fit].iter().map(|&s| f32::from_sample(s)));
         }
@@ -278,9 +357,10 @@ impl Writer {
         if dropped > 0 {
             self.stats.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
         }
+        self.stats.last_block_ns.store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        self.stats.writing.fetch_add(1, Ordering::AcqRel);
         self.stats.frames.fetch_add(frames as u64, Ordering::Relaxed);
         self.stats.callbacks.fetch_add(1, Ordering::Relaxed);
-        self.stats.last_block_ns.store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
     }
 }
 
@@ -357,6 +437,32 @@ mod tests {
         assert_eq!(stats.gaps.load(Ordering::Relaxed), 1);
         w.write(&block, at_ms(70));
         assert_eq!(stats.gaps.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn device_is_picked_by_id_before_name() {
+        let d = |name: &str, id: &str| (name.to_string(), id.to_string());
+        let devices = [
+            d("Wireless Mic Rx, USB Audio", "sysdefault:CARD=Rx"),
+            d("Wireless Mic Rx, USB Audio", "plughw:CARD=Rx,DEV=0"),
+            d("Wireless Mic Rx, USB Audio", "hw:CARD=Rx,DEV=0"),
+            d("rockchip-rk809", "hw:CARD=rockchiprk809,DEV=0"),
+        ];
+        assert_eq!(pick_device(&devices, "hw:CARD=Rx,DEV=0"), Some(2));
+        assert_eq!(pick_device(&devices, "hw:CARD=Rx"), Some(2));
+        assert_eq!(pick_device(&devices, "plughw:CARD=Rx"), Some(1));
+        assert_eq!(pick_device(&devices, "Wireless"), Some(0));
+        assert_eq!(pick_device(&devices, "rk809"), Some(3));
+        assert_eq!(pick_device(&devices, "nothing"), None);
+    }
+
+    #[test]
+    fn arrival_time_belongs_to_the_reported_fill() {
+        let (mut w, c, stats) = writer(1024, 1);
+        w.write(&[0.0f32; 16], at_ms(0));
+        assert_eq!(stats.writing.load(Ordering::Relaxed) % 2, 0);
+        assert_eq!(c.slots(), 16);
+        assert!(stats.last_block_ns.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

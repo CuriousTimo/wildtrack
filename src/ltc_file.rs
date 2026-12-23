@@ -5,7 +5,6 @@ use std::error::Error;
 use std::path::Path;
 
 use crate::ltc::{LtcEvent, LtcFrame, LtcInput};
-use crate::timecode::Timecode;
 
 /// Samples per channel fed to the decoder at a time, like a capture block.
 const BLOCK_FRAMES: usize = 1024;
@@ -167,14 +166,13 @@ pub fn print(report: &Report, path: &Path, all_frames: bool) -> bool {
 
     if let Some(at) = report.frames_at_start {
         let fps = last.rate;
-        let whole = at.floor() as u64;
-        let tc = Timecode::from_frames(whole, fps.nominal());
+        let tc = crate::ltc::timecode_at(at, fps, last.drop_frame);
         // bext time_reference = samples since midnight at the file's rate.
         let time_reference = (at * f64::from(report.sample_rate) * f64::from(fps.den) / f64::from(fps.num)).round();
         println!(
             "Start     {}.{:02} at sample 0 (bext time_reference {})",
             tc,
-            ((at - whole as f64) * 100.0) as u32,
+            ((at - at.floor()) * 100.0) as u32,
             time_reference as u64
         );
     }

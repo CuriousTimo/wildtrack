@@ -9,20 +9,23 @@ if [[ $EUID -eq 0 ]]; then
 fi
 USER_NAME="$(id -un)"
 
-echo "==> Packages (build tools, ALSA, BlueZ, USB)"
+echo "==> Packages (build tools, ALSA, BlueZ, USB, tmux)"
 sudo apt-get update
 sudo apt-get install -y \
-    build-essential pkg-config git curl rsync \
+    build-essential pkg-config git curl rsync tmux \
     libasound2-dev alsa-utils \
     libdbus-1-dev bluez \
     libudev-dev usbutils
 
 echo "==> Rust toolchain"
-if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
+# rustup, not just any cargo: a distribution's own cargo cannot update itself.
+if ! command -v rustup >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 fi
-# shellcheck disable=SC1091
-source "$HOME/.cargo/env"
+if [[ -f "$HOME/.cargo/env" ]]; then
+    # shellcheck disable=SC1091
+    source "$HOME/.cargo/env"
+fi
 rustup update stable
 
 echo "==> USB access to the DJI receiver (udev rule)"
@@ -47,7 +50,8 @@ done
 
 echo "==> Recording folder"
 sudo mkdir -p /recordings
-sudo chown "$USER_NAME": /recordings
+# A drive mounted there (exFAT, FAT32) has no owner to change.
+mountpoint -q /recordings || sudo chown "$USER_NAME": /recordings
 
 echo
 echo "Done. Log out and back in (or reboot) so the new groups and limits apply."

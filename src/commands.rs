@@ -14,6 +14,9 @@ pub fn devices() -> Result<(), Box<dyn Error>> {
     for d in capture::list_inputs()? {
         let mark = if d.is_default { " (default)" } else { "" };
         println!("  {}{mark}", d.name);
+        if !d.id.is_empty() {
+            println!("      id: {}", d.id);
+        }
         if let Some(c) = &d.default_config {
             println!("      default: {c}");
         }
@@ -53,8 +56,8 @@ pub fn capture(args: CaptureArgs) -> Result<bool, Box<dyn Error>> {
     let mut cap = capture::open(&args.config)?;
     let ch = cap.channels;
     println!(
-        "Capturing {} | {} Hz, {} ch, {:?}, buffer {:?}",
-        cap.device_name, cap.sample_rate, ch, cap.format, cap.buffer
+        "Capturing {} ({}) | {} Hz, {} ch, {:?}, buffer {:?}",
+        cap.device_name, cap.device_id, cap.sample_rate, ch, cap.format, cap.buffer
     );
     let mut ltc = match args.ltc_channel {
         Some(c) if u16::from(c) > ch || c == 0 => {
@@ -168,9 +171,9 @@ pub fn dji(watch: bool) -> Result<bool, Box<dyn Error>> {
             match e {
                 DjiEvent::Attached(id) => println!("ATTACHED {id}"),
                 DjiEvent::Detached(id) => println!("DETACHED {id}"),
-                DjiEvent::StereoApplied(id) => {
-                    println!("STEREO   {id}: switched from mono to stereo")
-                }
+                DjiEvent::StereoRequested(id) => println!("STEREO   {id}: mono, asked to switch to stereo"),
+                DjiEvent::StereoConfirmed(id) => println!("STEREO   {id}: now in stereo"),
+                DjiEvent::StereoIgnored(id) => println!("FAILED   {id}: still mono after several requests"),
                 DjiEvent::StereoFailed { id, error } => {
                     println!("FAILED   {id}: stereo not applied: {error}")
                 }

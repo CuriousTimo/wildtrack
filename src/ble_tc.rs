@@ -31,8 +31,9 @@ use crate::timecode::{FrameRate, Timecode};
 
 /// Locked while notifications keep coming; after this the clock freewheels.
 const STALE_AFTER: Duration = Duration::from_secs(1);
-/// Errors up to this many frames are slewed out; larger ones re-jam.
-const SLEW_LIMIT_FRAMES: f64 = 2.0;
+/// Errors up to this size are slewed out. A larger one re-jams, but only
+/// when the next packet agrees: a single late packet is ignored.
+const SLEW_LIMIT: Duration = Duration::from_millis(80);
 /// Share of the error corrected per notification.
 const SLEW_GAIN: f64 = 0.1;
 const RECONNECT_AFTER: Duration = Duration::from_secs(2);
@@ -158,6 +159,8 @@ pub struct BleClock {
     /// (when, frames since midnight at that moment).
     anchor: Option<(Instant, f64)>,
     last_jam: Option<Instant>,
+    /// The error (in frames) of a packet that was too far off to slew.
+    outlier: Option<f64>,
     connected: bool,
 }
 
@@ -168,6 +171,8 @@ pub enum Jam {
     Slewed,
     /// Re-jammed: the error (in frames) was too large to slew.
     Jumped(f64),
+    /// One packet far off; taken as late unless the next one agrees.
+    Ignored,
 }
 
 impl BleClock {
@@ -178,6 +183,7 @@ impl BleClock {
             latency: layout.latency,
             anchor: None,
             last_jam: None,
+            outlier: None,
             connected: false,
         }
     }
@@ -196,22 +202,36 @@ impl BleClock {
 
     /// Jams to `tc`, which arrived at `at`.
     pub fn jam(&mut self, at: Instant, tc: Timecode) -> Jam {
-        let measured = label_frames(tc, self.rate, self.drop_frame) + self.latency.as_secs_f64() * self.rate.fps();
+        let fps = self.rate.fps();
+        let measured = label_frames(tc, self.rate, self.drop_frame) + self.latency.as_secs_f64() * fps;
         let result = match self.frames_at(at) {
             None => {
                 self.anchor = Some((at, measured));
                 Jam::First
             }
             Some(predicted) => {
-                let error = measured - predicted;
+                // The clock is not wrapped at midnight; the label is.
+                let day = timecode_tools::label::frames_per_day(self.rate.nominal(), self.drop_frame) as f64;
+                let error = (measured - predicted + day / 2.0).rem_euclid(day) - day / 2.0;
+                let limit = SLEW_LIMIT.as_secs_f64() * fps;
                 // A stale anchor (after a gap) is re-jammed rather than slewed.
-                let fresh = self.last_jam.is_some_and(|t| at.duration_since(t) < STALE_AFTER);
-                if fresh && error.abs() <= SLEW_LIMIT_FRAMES {
-                    self.anchor = Some((at, predicted + error * SLEW_GAIN));
-                    Jam::Slewed
-                } else {
+                let fresh = self.last_jam.is_some_and(|t| at.saturating_duration_since(t) < STALE_AFTER);
+                if !fresh {
+                    self.outlier = None;
                     self.anchor = Some((at, measured));
                     Jam::Jumped(error)
+                } else if error.abs() <= limit {
+                    self.outlier = None;
+                    self.anchor = Some((at, predicted + error * SLEW_GAIN));
+                    Jam::Slewed
+                } else if self.outlier.is_some_and(|before| (before - error).abs() <= limit) {
+                    // Two packets in a row say the same: the timecode moved.
+                    self.outlier = None;
+                    self.anchor = Some((at, measured));
+                    Jam::Jumped(error)
+                } else {
+                    self.outlier = Some(error);
+                    Jam::Ignored
                 }
             }
         };
@@ -284,6 +304,10 @@ pub fn spawn(target: Option<String>) -> mpsc::Receiver<BleUpdate> {
 struct Out<'a> {
     tx: &'a mpsc::Sender<BleUpdate>,
     last_error: Option<String>,
+    /// What the previous connection attempt reported, and this one so far.
+    /// An attempt is made every 2 s; the same story is told only once.
+    before: Vec<String>,
+    said: Vec<String>,
 }
 
 impl Out<'_> {
@@ -291,8 +315,15 @@ impl Out<'_> {
         self.tx.send(u).is_ok()
     }
 
-    fn event(&self, level: Level, text: impl Into<String>) -> bool {
-        self.send(BleUpdate::Event(level, text.into()))
+    fn event(&mut self, level: Level, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let repeat = self.before.contains(&text);
+        self.said.push(text.clone());
+        repeat || self.send(BleUpdate::Event(level, text))
+    }
+
+    fn next_attempt(&mut self) {
+        self.before = std::mem::take(&mut self.said);
     }
 
     /// Reports an error once, not on every retry.
@@ -306,8 +337,9 @@ impl Out<'_> {
 }
 
 async fn run(tx: &mpsc::Sender<BleUpdate>, target: Option<String>) {
-    let mut out = Out { tx, last_error: None };
+    let mut out = Out { tx, last_error: None, before: Vec::new(), said: Vec::new() };
     loop {
+        out.next_attempt();
         let result = session(&mut out, target.as_deref()).await;
         let alive = match result {
             Ok(Ended::Closed) => return,
@@ -526,13 +558,52 @@ mod tests {
         assert_eq!(clock.jam(late, tc(1, 0, 0, 1)), Jam::Slewed);
         let frames = clock.frames_at(late).unwrap() - label_frames(tc(1, 0, 0, 0), FrameRate::FPS_25, false);
         assert!((frames - 1.45).abs() < 1e-9, "moved only 10% of the 0.5 frame error: {frames}");
-        // A timecode change on the master: re-jam.
-        let t2 = t0 + Duration::from_millis(100);
-        assert!(matches!(clock.jam(t2, tc(5, 0, 0, 0)), Jam::Jumped(_)));
-        assert_eq!(clock.now(t2).1.unwrap().to_string(), "05:00:00:00");
+        // One packet 200 ms late is ignored; the clock stays where it was.
+        let t1 = t0 + Duration::from_millis(280);
+        assert_eq!(clock.jam(t1, tc(1, 0, 0, 2)), Jam::Ignored);
+        assert_eq!(clock.now(t1).1.unwrap().to_string(), "01:00:00:06");
+        assert_eq!(clock.jam(t1 + Duration::from_millis(40), tc(1, 0, 0, 8)), Jam::Slewed);
+        // A timecode change on the master: re-jam once two packets agree.
+        let t2 = t0 + Duration::from_millis(400);
+        assert_eq!(clock.jam(t2, tc(5, 0, 0, 0)), Jam::Ignored);
+        let t2 = t2 + Duration::from_millis(40);
+        assert!(matches!(clock.jam(t2, tc(5, 0, 0, 1)), Jam::Jumped(_)));
+        assert_eq!(clock.now(t2).1.unwrap().to_string(), "05:00:00:01");
         // After a gap the stale anchor is not slewed.
         let t3 = t2 + Duration::from_secs(5);
         assert!(matches!(clock.jam(t3, tc(5, 0, 5, 1)), Jam::Jumped(_)));
+    }
+
+    #[test]
+    fn a_repeated_connection_attempt_tells_its_story_once() {
+        let (tx, rx) = mpsc::channel();
+        let mut out = Out { tx: &tx, last_error: None, before: Vec::new(), said: Vec::new() };
+        for attempt in 0..3 {
+            out.next_attempt();
+            out.event(Level::Info, "connected");
+            out.event(Level::Warn, "stopped after 10 packets");
+            if attempt == 2 {
+                out.event(Level::Warn, "something new");
+            }
+        }
+        let texts: Vec<String> = rx
+            .try_iter()
+            .filter_map(|u| match u {
+                BleUpdate::Event(_, text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["connected", "stopped after 10 packets", "something new"]);
+    }
+
+    #[test]
+    fn midnight_is_not_a_jump() {
+        let mut clock = BleClock::new(&layout("h=0,m=1,s=2,f=3"));
+        clock.set_connected(true);
+        let t0 = Instant::now();
+        clock.jam(t0, tc(23, 59, 59, 24));
+        assert_eq!(clock.jam(t0 + Duration::from_millis(40), tc(0, 0, 0, 0)), Jam::Slewed);
+        assert_eq!(clock.now(t0 + Duration::from_millis(80)).1.unwrap().to_string(), "00:00:00:01");
     }
 
     #[test]

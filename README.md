@@ -39,9 +39,11 @@ wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 12
 
 This runs the same dashboard on real devices: DJI audio meters, LTC from the TC-1 (FREE after a loss) and DJI status. **`r` records** a BWF take to `<rec-dir>/<date>/T001_YYYYMMDD_HHMMSS.wav`, stamped with the LTC timecode. Add `--format float32` for 32-bit float files. `--ble` connects to the UltraSync BLUE, but its timecode cannot be decoded until the byte layout is captured (D7).
 
-**Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails or hangs mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time, or why it cannot be used (`not mounted`, `read-only`, …).
+**Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails or hangs mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time, or why it cannot be used (`not mounted`, `read-only`, `full`, …). A destination that failed is not used again until a test write to it has succeeded. One that stops taking data for a few seconds shows `REC STALLED` while its audio waits in a queue.
 
-**If the audio input goes away during a take** (receiver unplugged), the take is closed, the header shows `INPUT LOST`, and recording resumes in a new take when the input is back. Lost audio (ring buffer overflow, input gaps, a disk that is too slow) is reported in the events and flagged in the header as `AUDIO LOST`.
+**If the audio input goes away during a take** (receiver unplugged), the take is closed, the header shows `INPUT LOST`, and recording resumes in a new take once the input delivers audio again and a destination is usable. Lost audio (ring buffer overflow, a disk that is too slow) is reported in the events, flagged in the header as `AUDIO LOST`, and replaced by silence of the same length in the file, so everything after it stays on its timecode. Gaps inside the audio device itself (xruns) are counted but their length is unknown, so they are not padded.
+
+**If the terminal goes away during a take** (SSH dropped), recording continues without a screen; see [docs/PI-SETUP.md](docs/PI-SETUP.md) for tmux, which keeps the screen too. Every event is also written to `~/.local/state/wildtrack/events.log` (`--log` changes the file).
 
 ## Hardware test commands
 
@@ -54,7 +56,7 @@ wildtrack dji                           # put the DJI receiver in Stereo mode, s
 wildtrack dji --watch                   # keep running; handles unplug/replug
 ```
 
-`-d` matches part of the device name. On Linux the DJI receiver needs a udev rule for USB access; `wildtrack dji` prints it when access is denied.
+`-d` takes a device id as `wildtrack devices` prints it (`hw:CARD=…`), or part of the device name. On Linux the DJI receiver needs a udev rule for USB access; `wildtrack dji` prints it when access is denied.
 
 ## Check a TC-1 recording
 
@@ -106,7 +108,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - On Linux, **ALSA is the lowest-latency path**: PipeWire, JACK and PulseAudio all run on top of it. Open the `hw:` device directly, not `default` or `plughw`, and leave out PipeWire and JACK.
 - ALSA is rarely the bottleneck. What sets latency:
   - **Buffer size** (period size × periods), the biggest knob. For example, 2 × 64 frames at 48 kHz ≈ 2.7 ms, set with `cpal::BufferSize::Fixed`.
-  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns. Wildtrack enables cpal's `realtime` feature. On Linux the user needs RT rights, e.g. membership of the `audio` group plus `@audio - rtprio 95` in `/etc/security/limits.d/audio.conf`.
+  - **Real-time priority** (`SCHED_FIFO`) for the audio thread. Without it, small buffers cause xruns. On Linux Wildtrack sets it itself in the audio thread's first callback (cpal's `realtime` feature does nothing there without D-Bus and rtkit), and warns in the events when it is refused. The user needs RT rights: membership of the `audio` group plus `@audio - rtprio 95` in `/etc/security/limits.d/` (`scripts/pi-setup.sh` sets both).
   - **USB audio** works in 1 ms packets, and the receiver buffers internally. We do not control either.
   - **The wireless link** from TX to the DJI receiver. This is probably by far the largest delay; the exact figure is unknown.
 - **Recording** does not depend on latency, only on tying every sample exactly to timecode (LTC ↔ sample counter).
@@ -152,11 +154,13 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 ### 4. File format
 - Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
 - The take's stamp is the timecode at the moment its first sample arrived. Where it came from (`LTC locked`, `BLE freewheeling, 340 s without signal`, `none, system clock`) is written into the `bext` description and an iXML `NOTE`. Freewheel has no time limit: a stamp that has drifted a frame is more use than none, but REC warns and the UI shows how long the source has been gone.
-- LTC cannot tell 24 from 23.976 (or 30 from 29.97) by its bits; Wildtrack measures the frame spacing for 2 s. Until then the UI shows the rate with a `?`, and a take started in that window logs an error.
+- LTC cannot tell 24 from 23.976 (or 30 from 29.97) by its bits; Wildtrack measures the frame spacing in half-second pieces and takes the median of the last few, so samples lost in one piece cannot turn 23.976 into 24. Until the first 1.5 s have been measured the UI shows the rate with a `?`, and a take started in that window logs an error. After a loss or jump the rate measured before it is used until it has been measured again; a take started in that window says so.
+- A source whose input stream stops (unplugged, stalled) goes to FREE and its clock runs on from the last sample that arrived; it never stays locked on its last value.
 - With LTC on its own input (RK809), LTC and audio run on different clocks. The stamp is corrected for when each stream's last sample arrived, which leaves the difference in device latency (a few ms, not measured). Drift during a long take is not corrected yet (D14).
 - Sample format (`--format`): **`int24`** (default) or **`float32`**. Float keeps peaks above 0 dBFS, but only when the input itself delivers float, as 32-bit float mics and receivers do. The DJI receiver and the RK809 deliver 24-bit integer, so for them float only makes files a third larger. In `int24`, overs are clipped to full scale (never wrapped). The header shows the active format.
 - `bext`: `time_reference` (samples since midnight at 48 kHz), `origination_date`/`origination_time`.
 - `iXML`: frame rate, track names, project/tape metadata.
+- Mono and stereo files are tagged front centre and left/right. Files with three or more channels carry no speaker positions (channel mask 0): they are separate microphones, not a surround mix.
 - The writer fsyncs every second and the chunk sizes are kept current, so a power loss leaves a playable file up to the last second. Files grow past 4 GiB as RF64 (tested with 4.5 GB files, read back by macOS).
 
 ---

@@ -2,7 +2,9 @@
 //!
 //! Renders a [`Snapshot`] at ~25 fps and forwards key presses as [`Command`]s.
 
-use std::io;
+use std::io::{self, IsTerminal};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -22,21 +24,137 @@ const METER_MIN_DB: f32 = -60.0;
 const LABEL_W: usize = 17;
 const VALUE_W: usize = 22;
 
-pub fn run(source: &mut impl Source) -> io::Result<()> {
-    let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, source);
-    ratatui::restore();
+/// Signals from outside, as flags the screen loop looks at.
+pub struct Signals {
+    /// SIGTERM or SIGINT: stop cleanly.
+    pub quit: Arc<AtomicBool>,
+    /// SIGHUP: the terminal (the SSH session) is gone.
+    pub hangup: Arc<AtomicBool>,
+}
+
+impl Signals {
+    /// Takes over the three signals; without this any of them would end the
+    /// program at once, in the middle of a take.
+    pub fn install() -> io::Result<Self> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let signals = Self { quit: Arc::default(), hangup: Arc::default() };
+        for signal in [SIGTERM, SIGINT] {
+            // A second one ends the program at once, should the first not get through.
+            signal_hook::flag::register_conditional_shutdown(signal, 1, signals.quit.clone())?;
+            signal_hook::flag::register(signal, signals.quit.clone())?;
+        }
+        signal_hook::flag::register(SIGHUP, signals.hangup.clone())?;
+        Ok(signals)
+    }
+}
+
+/// How the screen ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// The user quit, or the program was asked to stop.
+    Quit,
+    /// The terminal went away; the recorder may still be busy.
+    TerminalLost,
+}
+
+/// What the terminal has for us.
+enum Input {
+    /// Nothing within the time given (or a signal came in).
+    None,
+    Ready,
+    /// The terminal has gone away.
+    Gone,
+}
+
+/// Waits for key presses, at most for `wait`.
+///
+/// This stands in front of crossterm's own `poll`, which must not be called
+/// on a terminal that has gone away (a closed SSH session): it then reads
+/// "end of file" in a loop and never returns, and the program could neither
+/// carry on without a screen nor stop.
+#[cfg(unix)]
+fn wait_for_input(wait: Duration) -> Input {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let timeout = Timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ };
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Input::None,
+        Ok(_) => {
+            let gone = fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
+            // End of file shows as "readable" with nothing to read.
+            let empty = rustix::io::ioctl_fionread(&stdin).is_ok_and(|bytes| bytes == 0);
+            if gone || empty { Input::Gone } else { Input::Ready }
+        }
+        Err(_) => Input::Gone,
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_input(wait: Duration) -> Input {
+    match event::poll(wait) {
+        Ok(true) => Input::Ready,
+        Ok(false) => Input::None,
+        Err(_) => Input::Gone,
+    }
+}
+
+pub fn run(source: &mut impl Source, signals: &Signals) -> io::Result<Exit> {
+    // Keys are read from standard input, which must be the terminal itself.
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other("the screen needs a terminal (standard input is not one)"));
+    }
+    let mut terminal = ratatui::try_init()?;
+    let result = event_loop(&mut terminal, source, signals);
+    let lost = match &result {
+        Ok(exit) => *exit == Exit::TerminalLost,
+        Err(_) => !io::stdin().is_terminal(),
+    };
+    if lost {
+        discard_output();
+    }
+    let _ = ratatui::try_restore();
     result
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source) -> io::Result<()> {
+/// Sends everything printed from now on nowhere. Printing to a terminal
+/// that has gone away fails, and code that prints with `eprintln!` (the
+/// terminal library does, when it is dropped) then takes the whole program
+/// down, take and all.
+#[cfg(unix)]
+fn discard_output() {
+    if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+        let _ = rustix::stdio::dup2_stdout(&null);
+        let _ = rustix::stdio::dup2_stderr(&null);
+    }
+}
+
+#[cfg(not(unix))]
+fn discard_output() {}
+
+fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source, signals: &Signals) -> io::Result<Exit> {
     let mut next_frame = Instant::now();
     loop {
+        if signals.quit.load(Ordering::Relaxed) {
+            return Ok(Exit::Quit);
+        }
+        if signals.hangup.load(Ordering::Relaxed) {
+            return Ok(Exit::TerminalLost);
+        }
         let snap = source.snapshot();
         terminal.draw(|f| draw(f, snap))?;
 
         next_frame = (next_frame + FRAME_TIME).max(Instant::now());
-        while event::poll(next_frame.saturating_duration_since(Instant::now()))? {
+        loop {
+            match wait_for_input(next_frame.saturating_duration_since(Instant::now())) {
+                Input::None => break,
+                Input::Gone => return Ok(Exit::TerminalLost),
+                Input::Ready => {}
+            }
+            // The bytes may not be a whole key press yet.
+            if !event::poll(Duration::ZERO)? {
+                continue;
+            }
             let Event::Key(key) = event::read()? else {
                 continue;
             };
@@ -44,10 +162,10 @@ fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source) -> io::R
                 continue;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                return Ok(());
+                return Ok(Exit::Quit);
             }
             let cmd = match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(Exit::Quit),
                 KeyCode::Char('r') | KeyCode::Char(' ') => Command::ToggleRecord,
                 KeyCode::Char('m') => Command::Mark,
                 KeyCode::Char('l') => Command::SimulateFault(Fault::Ltc),
@@ -66,6 +184,11 @@ fn draw(f: &mut Frame, s: &Snapshot) {
         let msg = format!("Terminal too small: {}x{}, need {MIN_W}x{MIN_H}", area.width, area.height);
         let y = area.y + area.height / 2;
         f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), Rect { y, height: 1, ..area });
+        // Whether it records must stay visible at any size.
+        if y > area.y {
+            let state = Paragraph::new(Line::from(state_span(s))).alignment(Alignment::Center);
+            f.render_widget(state, Rect { y: y - 1, height: 1, ..area });
+        }
         return;
     }
 
@@ -88,8 +211,9 @@ fn draw(f: &mut Frame, s: &Snapshot) {
     draw_footer(f, footer, s);
 }
 
-fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
-    let state = match &s.recording {
+/// The recorder's state in a few words: the first thing to read.
+fn state_span(s: &Snapshot) -> Span<'static> {
+    match &s.recording {
         // Old data must never look live.
         _ if s.stalled => Span::styled(
             " ■ RECORDER NOT RESPONDING · this screen is old ",
@@ -108,24 +232,42 @@ fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
             " ■ INPUT LOST · resumes when it is back ",
             Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
         ),
+        // Standby with nothing to record from is not standby.
+        None if !s.audio_in.open => Span::styled(
+            " ■ NO AUDIO INPUT ",
+            Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
         None => {
             Span::styled(format!(" STBY  next T{:03} ", s.next_take), Style::new().fg(Color::Black).bg(Color::Gray))
         }
-    };
+    }
+}
+
+fn draw_header(f: &mut Frame, area: Rect, s: &Snapshot) {
+    let state = state_span(s);
     let mut left = vec![Span::styled(" WILDTRACK ", Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)), state];
     if s.demo {
         left.push(Span::raw(" "));
         left.push(Span::styled(" DEMO ", Style::new().fg(Color::Black).bg(Color::Yellow)));
     }
     let left_width: usize = left.iter().map(|sp| sp.width()).sum();
-    let storage = match s.storage_left_secs {
-        Some(secs) => format!("{} · {} left on {}", s.rec_format, storage(secs), s.rec_dir),
-        None => format!("{} · {} not writable", s.rec_format, s.rec_dir),
+    let clock = chrono::Local::now().format("%H:%M:%S");
+    // From complete to bare: the time left is the last thing to go.
+    let right = match s.storage_left_secs.map(storage) {
+        Some(left) => [
+            format!("{} · {left} left on {}   {clock} ", s.rec_format, s.rec_dir),
+            format!("{} · {left} left on {} ", s.rec_format, s.rec_dir),
+            format!("{left} left "),
+        ],
+        None => [
+            format!("{} · {} not writable   {clock} ", s.rec_format, s.rec_dir),
+            format!("{} not writable ", s.rec_dir),
+            "not writable ".to_string(),
+        ],
     };
-    let right = format!("{storage}   {} ", chrono::Local::now().format("%H:%M:%S"));
     f.render_widget(Paragraph::new(Line::from(left)), area);
-    // Skip the right half on narrow terminals rather than overwrite the state.
-    if left_width + right.len() < area.width as usize {
+    // Never overwrite the state on a narrow terminal.
+    if let Some(right) = right.into_iter().find(|r| left_width + r.chars().count() < area.width as usize) {
         f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
     }
 }
@@ -135,14 +277,14 @@ fn draw_timecode(f: &mut Frame, area: Rect, s: &Snapshot) {
 
     let (title, color, tc) = match s.master() {
         Some(m) => (
+            // Lock and age first: they must fit, whatever follows.
             format!(
-                " TC · {} ({}) · {}{} fps · {}{} ",
+                " {}{} · {} · {}{} fps ",
+                m.lock.label(),
+                m.free_secs.map_or_else(String::new, |s| format!(" {}", age(s))),
                 m.name,
-                m.device,
                 m.rate.label(),
                 if m.rate_assumed { "?" } else { "" },
-                m.lock.label(),
-                m.free_secs.map_or_else(String::new, |s| format!(" {}", age(s)))
             ),
             lock_color(m.lock),
             m.timecode,
@@ -281,22 +423,30 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
         let (mark, color) = match dest.state {
             DestState::Ready => ("●", Color::Green),
             DestState::Recording => ("●", Color::Red),
+            DestState::Stalled => ("●", Color::Yellow),
             DestState::Failed => ("✕", Color::Red),
             DestState::Unavailable => ("○", Color::DarkGray),
         };
-        let detail = match (dest.state, dest.free_secs) {
+        let mut detail = match (dest.state, dest.free_secs) {
             (DestState::Failed, _) => "FAILED".to_string(),
             (DestState::Unavailable, _) if !dest.note.is_empty() => dest.note.clone(),
             (DestState::Unavailable, _) => "not writable".to_string(),
+            (DestState::Stalled, _) => "REC STALLED".to_string(),
             (DestState::Recording, Some(secs)) => format!("REC {}", storage(secs)),
             (_, Some(secs)) => storage(secs),
             (_, None) => String::new(),
         };
+        if dest.state != DestState::Unavailable && !dest.note.is_empty() {
+            detail = format!("{detail} {}", dest.note);
+        }
+        // The path gets what is left of the row, and is cut at the front.
+        let detail = format!(" {detail:<12} ");
+        let room = (area.width as usize).saturating_sub(2 + 11 + 1 + detail.chars().count());
         lines.push(Line::from(vec![
             Span::raw("Rec        "),
             Span::styled(mark, Style::new().fg(color)),
-            Span::styled(format!(" {detail:<12}"), Style::new().fg(color)),
-            Span::raw(tail(&dest.path, 18)),
+            Span::styled(detail, Style::new().fg(color)),
+            Span::raw(if room >= 4 { tail(&dest.path, room) } else { String::new() }),
         ]));
     }
 
@@ -304,27 +454,37 @@ fn draw_devices(f: &mut Frame, area: Rect, s: &Snapshot) {
 }
 
 fn draw_events(f: &mut Frame, area: Rect, s: &Snapshot) {
+    /// "HH:MM:SS TAG  " before the text.
+    const PREFIX: usize = 14;
     let block = Block::bordered().title(" Events ");
-    let rows = block.inner(area).height as usize;
-    let skip = s.events.len().saturating_sub(rows);
-    let lines: Vec<Line> = s
-        .events
-        .iter()
-        .skip(skip)
-        .map(|e| {
-            let (tag, color) = match e.level {
-                Level::Info => ("INFO", Color::Gray),
-                Level::Warn => ("WARN", Color::Yellow),
-                Level::Error => ("ERR ", Color::Red),
-            };
-            Line::from(vec![
-                Span::styled(e.at.format("%H:%M:%S ").to_string(), dim()),
-                Span::styled(tag, Style::new().fg(color).add_modifier(Modifier::BOLD)),
-                Span::raw(" "),
-                Span::raw(e.text.clone()),
-            ])
-        })
-        .collect();
+    let inner = block.inner(area);
+    let (rows, text_w) = (inner.height as usize, (inner.width as usize).saturating_sub(PREFIX).max(8));
+    // The newest events that fit, each on as many rows as its text needs.
+    let mut lines: Vec<Line> = Vec::new();
+    for e in s.events.iter().rev() {
+        let pieces = wrap(&e.text, text_w);
+        if lines.len() + pieces.len() > rows {
+            break;
+        }
+        let (tag, color) = match e.level {
+            Level::Info => ("INFO", Color::Gray),
+            Level::Warn => ("WARN", Color::Yellow),
+            Level::Error => ("ERR ", Color::Red),
+        };
+        // Built bottom-up, so the last piece goes in first.
+        for (i, piece) in pieces.into_iter().enumerate().rev() {
+            lines.push(match i {
+                0 => Line::from(vec![
+                    Span::styled(e.at.format("%H:%M:%S ").to_string(), dim()),
+                    Span::styled(tag, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::raw(" "),
+                    Span::raw(piece),
+                ]),
+                _ => Line::from(format!("{:PREFIX$}{piece}", "")),
+            });
+        }
+    }
+    lines.reverse();
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -451,6 +611,33 @@ fn tail(path: &str, max: usize) -> String {
     if n <= max { path.to_string() } else { format!("…{}", path.chars().skip(n - max + 1).collect::<String>()) }
 }
 
+/// `text` in rows of at most `width` characters, broken at spaces where
+/// possible. Always at least one row.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        if used > 0 && used + 1 + word.len() <= width {
+            rows.last_mut().unwrap().push(' ');
+            used += 1;
+        } else if used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        // A word longer than a row (a path) is cut.
+        while word.len() > width - used {
+            let rest = word.split_off(width - used);
+            rows.last_mut().unwrap().extend(word);
+            rows.push(String::new());
+            (word, used) = (rest, 0);
+        }
+        used += word.len();
+        rows.last_mut().unwrap().extend(word);
+    }
+    rows
+}
+
 /// Short age: "45s", "12m", "3h05m".
 fn age(secs: u64) -> String {
     match secs {
@@ -537,8 +724,9 @@ mod tests {
             rec_dirs: vec![std::env::temp_dir()],
             format: Default::default(),
             ble: None,
+            notes: Vec::new(),
         };
-        let mut live = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot()).unwrap();
+        let mut live = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot(), None).unwrap();
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         for _ in 0..75 {

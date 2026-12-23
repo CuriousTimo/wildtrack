@@ -12,6 +12,7 @@
 - **Mount under `/media`, `/mnt` or `/run/media`.** If a card is not mounted, its mount point is just an empty folder on the eMMC. For a `--rec-dir` under those folders Wildtrack checks that a drive is really mounted there: otherwise the destination shows `not mounted` and REC skips it. A folder elsewhere (such as `/recordings`) is taken as it is.
 
 - **SD over USB stick.** The USB bus also carries the DJI receiver. A stick sticks out, and it can drop off on a bump or when power sags. Use a "high endurance" or "video" class microSD card (V30 or better).
+- **Not FAT32.** A FAT32 card cannot hold a file larger than 4 GiB, so a take ends there (about 4 hours of 2-channel 24-bit audio, less with more channels or float). Wildtrack shows `FAT32` on the destination and warns at REC; it does not split takes. Format cards as exFAT.
 - **File system:** **exFAT** reads directly on the Mac, in Finder and in DaVinci Resolve. It has no journal, so a power cut can damage the file system. Wildtrack fsyncs periodically to limit the damage. **ext4** survives power cuts better, but the Mac cannot read it without extra software. **Start with exFAT** for the convenience.
 - **To check on the board:** whether the Base Board's microSD slot works next to the eMMC. On some compute-module boards the SD slot is disabled when the module has eMMC. If it is, record to a USB stick or to the eMMC.
 
@@ -34,12 +35,16 @@ On the **Mac**, copy the setup script over and run it on the Pi:
 
 ```sh
 scp scripts/pi-setup.sh user@pi:
-ssh user@pi ./pi-setup.sh
+ssh -t user@pi ./pi-setup.sh
 ```
 
-It installs the build tools, ALSA, BlueZ and Rust, adds the udev rule for the DJI receiver, grants real-time audio rights and creates `/recordings`. **Log out and back in** afterwards. Then check:
+(`-t` gives `sudo` a terminal to ask for the password on.) The script installs the build tools, ALSA, BlueZ, tmux and Rust, adds the udev rule for the DJI receiver, grants real-time audio rights and creates `/recordings`. It can be run again. **Log out and back in** afterwards. Then check:
 - `ulimit -r` prints 95
 - `groups` includes `audio` and `plugdev`
+
+### Real-time priority
+
+Wildtrack asks for real-time scheduling (`SCHED_FIFO`, priority 70) for its audio threads itself, the first time each one runs. That needs the right the setup script grants: membership of the `audio` group plus the `rtprio 95` limit, both of which only apply to logins made afterwards. If it is refused, the events show `no real-time priority (Operation not permitted)`; recording still works, but small buffers will then drop audio under load.
 
 ## 3. Build Wildtrack on the Pi
 
@@ -49,9 +54,24 @@ On the **Mac**:
 scripts/deploy.sh user@pi
 ```
 
-This syncs the source (without `target/` and `.git`) and runs `cargo build --release` on the Pi. The first build takes several minutes. After that the binary is at `~/.local/bin/wildtrack`. Make sure `~/.local/bin` is in your `PATH`.
+This syncs what the build needs (`Cargo.toml`, `Cargo.lock`, `src/`, `scripts/`) and runs `cargo build --release` on the Pi. Other files in `~/wildtrack` on the Pi are left alone. The first build takes several minutes. After that the binary is at `~/.local/bin/wildtrack`. Make sure `~/.local/bin` is in your `PATH`.
 
-## 4. Tonight's test plan
+## 4. Run it inside tmux
+
+Start Wildtrack in a `tmux` session, so the screen survives a dropped SSH connection:
+
+```sh
+tmux new -A -s wildtrack      # start the session, or get back into it
+wildtrack --audio-device …    # inside it
+```
+
+Detach with `Ctrl-b d`; after a dropped connection log in again and run the same `tmux` command to get the screen back.
+
+Without tmux a take is still safe: when the terminal goes away during a take, Wildtrack keeps recording without a screen and ends when the take does. There is then no way to get the screen back; stop the take cleanly with `pkill wildtrack` from a new login. With no take running it simply exits.
+
+Every event is also written to `~/.local/state/wildtrack/events.log` (change with `--log`), with date and time. Read it after a session, or follow it from a second login with `tail -f`.
+
+## 5. Tonight's test plan
 
 Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 
@@ -59,11 +79,12 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 |---|---|---|
 | D1: devices | `arecord -l` and `wildtrack devices` | The DJI receiver and the RK809 card are listed; `wildtrack devices` finds the DJI receiver. |
 | D1: UI | `wildtrack --demo` | The dashboard works over SSH, in a terminal of at least 80×24. |
-| D4: DJI | `wildtrack dji --watch` | Prints `STEREO … switched from mono to stereo` (or is already stereo). Shows TX names and battery. Unplug and replug to see it re-applied. |
+| D4: DJI | `wildtrack dji --watch` | Prints `STEREO … asked to switch to stereo` and then `now in stereo` (or it is already stereo). Shows TX names and battery. Unplug and replug to see it re-applied. |
 | D3: capture | `wildtrack capture -d <DJI name> -b 128 -s 60` | Tap each mic: TX1 moves ch1, TX2 moves ch2. The run ends `CLEAN`. |
 | D2: LTC chain | `arecord -D plughw:<rk809>,0 -f S16_LE -r 48000 -c 2 -d 20 tc1.wav` then `wildtrack ltc tc1.wav` (try `-c 2`) | LOCK, the TC-1 timecode, the right fps. Peak level roughly −30 to −10 dBFS. |
 | D5: live LTC | `wildtrack capture -d <rk809> --ltc 1` | LTC timecode every second that matches the TC-1 display. |
-| D6: live UI | `wildtrack --audio-device <DJI> --ltc-device <rk809> --ltc-channel 1 --buffer 128` | Meters move, LTC shows LOCK; pulling the TC-1 cable gives FREE. |
+| D6: live UI | `wildtrack --audio-device <DJI> --ltc-device <rk809> --ltc-channel 1 --buffer 128` | Meters move, LTC shows LOCK; pulling the TC-1 cable gives FREE with a timecode that keeps running. The opening events name each input with its id and sample format (`I24` or `I32`, not `I16`), and there is no `no real-time priority` warning. |
+| D6: SSH drop | Start a take, close the terminal window, log in again, `tail ~/.local/state/wildtrack/events.log`, then `pkill wildtrack` | `Screen lost: recording goes on`, and after the `pkill` a `STOP` line; the file is complete. |
 | D10: record | In the live UI press `r`, talk into both mics for ~20 s, press `r` again (add `--rec-dir` for the SD card or stick) | `STOP T001_…wav: N frames` in the events. |
 | D10: redundancy | Run with two `--rec-dir` (SD + stick or NVMe), press `r`, pull the SD card after ~10 s, wait, press `r` | `Destination … failed` and `Take continues on 1 destination`; the other file is complete and the pulled one plays up to the pull. |
 | D10: input lost | During a take, unplug the DJI receiver, wait for `INPUT LOST`, plug it back in | The take is closed and a new take starts by itself when the receiver is back. Press `r` while waiting to cancel that. |
@@ -71,10 +92,11 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 | D3: long run | `wildtrack capture -d <DJI> -b 128 -s 1800` | 30 minutes, `CLEAN`. If not, try `-b 256`. |
 | D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |
 
-Device names for `-d` / `--audio-device` are any part of the name shown by `wildtrack devices`.
+For `-d` / `--audio-device` / `--ltc-device`, give the device's **id** as `wildtrack devices` prints it (for example `hw:CARD=Receiver,DEV=0`, or just its start `hw:CARD=Receiver`), or any part of its name. On Linux one card shows up several times under the same name (`hw:`, `plughw:`, `sysdefault:`, …); only the id tells them apart, and a name picks the first one listed. Use the `hw:` id. If it offers 16-bit only (the events say so), use the `plughw:` id of the same card: ALSA then converts packed 24-bit, which the audio library cannot open directly.
 
 ## If something fails
 
 - **`no USB permission` for the DJI receiver:** run `pi-setup.sh` again, log out and back in, and replug the receiver.
 - **Drops or gaps in `capture`:** use a bigger buffer (`-b 256`), and check `ulimit -r`. Without RT rights the audio thread runs at normal priority.
+- **`no real-time priority` in the events:** log out and back in after `pi-setup.sh`; check `ulimit -r` (95) and `groups` (`audio`).
 - **LTC not found:** check the channel (`-c 1` or `-c 2`) and the level. On a mic input, LTC from the TC-1 `A-OUT` may need a lower mic gain in `alsamixer`.

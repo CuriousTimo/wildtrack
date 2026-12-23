@@ -10,11 +10,13 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bwavfile::{Bext, WAVE_TAG_EXTENDED, WAVE_UUID_FLOAT, WaveFmt, WaveFmtExtended, WaveWriter};
+use bwavfile::{Bext, WAVE_TAG_EXTENDED, WAVE_UUID_FLOAT, WAVE_UUID_PCM, WaveFmt, WaveFmtExtended, WaveWriter};
 use chrono::{DateTime, Local};
 
 use crate::storage;
@@ -64,8 +66,21 @@ const QUEUE_BLOCKS: usize = 512;
 const STUCK_AFTER: Duration = Duration::from_secs(2);
 /// How long a take may need to be finalised before giving up on it.
 const FINISH_WITHIN: Duration = Duration::from_secs(10);
-/// WAV has a speaker mask of 32 bits, and bwavfile counts channels by it.
 const MAX_CHANNELS: u16 = 32;
+/// A healthy writer comes round at least every [`SYNC_EVERY`]; one that has
+/// been busy for this long is shown as stalled.
+pub const STALLED_AFTER: Duration = Duration::from_millis(2500);
+/// Silence is written in pieces of this many frames.
+const SILENCE_FRAMES: usize = 4096;
+
+/// What goes to the writer thread.
+enum Msg {
+    /// Interleaved samples, whole frames.
+    Block(Vec<f32>),
+    /// This many samples were lost before they got here: write silence
+    /// instead, so that everything after it stays at its place in time.
+    Silence(u64),
+}
 
 /// Everything needed to open a take.
 #[derive(Clone, Debug)]
@@ -94,14 +109,22 @@ pub struct TakeSummary {
 pub struct Recorder {
     pub path: PathBuf,
     /// Dropping it tells the writer to finish the file.
-    tx: Option<SyncSender<Vec<f32>>>,
+    tx: Option<SyncSender<Msg>>,
     handle: Option<JoinHandle<io::Result<TakeSummary>>>,
-    /// Samples dropped because the writer could not keep up.
+    /// Samples dropped because the writer could not keep up. The file gets
+    /// silence in their place.
     pub dropped: u64,
+    /// Samples of silence still to be sent to the writer.
+    owed: u64,
     /// Since when the queue has been full.
     full_since: Option<Instant>,
     /// Gets a message once the file is open; dropped when that failed.
     opened: Receiver<()>,
+    is_open: bool,
+    /// When the take started, and the writer's last sign of life in ms
+    /// after that.
+    born: Instant,
+    beat_ms: Arc<AtomicU64>,
     /// Set by [`Recorder::begin_stop`].
     stopping_since: Option<Instant>,
 }
@@ -128,8 +151,9 @@ pub fn next_take(rec_dir: &Path, today: DateTime<Local>) -> u32 {
 
 impl Recorder {
     /// Starts a writer thread that creates the file and then records. Opening
-    /// happens on that thread because a hung card can block it for good; ask
-    /// [`Recorder::wait_open`] how it went.
+    /// happens on that thread because a hung card can block it for good.
+    /// Samples can be queued at once; [`Recorder::opened`] and
+    /// [`Recorder::failure`] tell how it went.
     pub fn start(rec_dir: &Path, info: TakeInfo) -> io::Result<Self> {
         if !(1..=MAX_CHANNELS).contains(&info.channels) {
             let text = format!("cannot record {} channels (1 to {MAX_CHANNELS})", info.channels);
@@ -139,6 +163,9 @@ impl Recorder {
         let (tx, rx) = mpsc::sync_channel(QUEUE_BLOCKS);
         let (report_open, opened) = mpsc::channel();
         let (dir, thread_path) = (rec_dir.to_path_buf(), path.clone());
+        let born = Instant::now();
+        let beat_ms = Arc::new(AtomicU64::new(0));
+        let beat = Beat { born, ms: beat_ms.clone() };
         let handle = std::thread::Builder::new().name("bwf-writer".into()).spawn(move || {
             let (frames_writer, sync_handle) = open_file(&dir, &thread_path, &info)?;
             if report_open.send(()).is_err() {
@@ -147,24 +174,45 @@ impl Recorder {
                 fs::remove_file(&thread_path)?;
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "opened too late"));
             }
-            write_loop(rx, frames_writer, sync_handle, usize::from(info.channels), info.format, thread_path)
+            beat.now();
+            write_loop(rx, frames_writer, sync_handle, usize::from(info.channels), info.format, thread_path, &beat)
         })?;
         Ok(Self {
             path,
             tx: Some(tx),
             handle: Some(handle),
             dropped: 0,
+            owed: 0,
             full_since: None,
             opened,
+            is_open: false,
+            born,
+            beat_ms,
             stopping_since: None,
         })
     }
 
+    /// Whether the file has been created. Never blocks.
+    pub fn opened(&mut self) -> bool {
+        self.is_open = self.is_open || self.opened.try_recv().is_ok();
+        self.is_open
+    }
+
+    /// How long ago the writer last got something done, opening included. A
+    /// healthy one comes round every second, with or without audio.
+    pub fn quiet_for(&self) -> Duration {
+        self.born.elapsed().saturating_sub(Duration::from_millis(self.beat_ms.load(Ordering::Relaxed)))
+    }
+
     /// Waits until the file is open, at most until `deadline`. Gives the
     /// recorder back only if it is.
+    #[cfg(test)]
     pub fn wait_open(mut self, deadline: Instant) -> io::Result<Self> {
         match self.opened.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(()) => Ok(self),
+            Ok(()) => {
+                self.is_open = true;
+                Ok(self)
+            }
             Err(RecvTimeoutError::Timeout) => {
                 self.abandon();
                 Err(io::Error::new(io::ErrorKind::TimedOut, "not responding"))
@@ -185,17 +233,42 @@ impl Recorder {
     }
 
     /// Queues interleaved samples (whole frames). Never blocks; if the
-    /// writer is behind, the block is dropped and counted.
+    /// writer is behind, the block is dropped and counted, and the file gets
+    /// as much silence once the writer accepts data again.
     pub fn write(&mut self, samples: &[f32]) {
-        let Some(tx) = &self.tx else { return };
-        match tx.try_send(samples.to_vec()) {
-            Ok(()) => self.full_since = None,
-            Err(TrySendError::Full(_)) => {
-                self.dropped += samples.len() as u64;
+        if self.settle() {
+            match self.tx.as_ref().map(|tx| tx.try_send(Msg::Block(samples.to_vec()))) {
+                Some(Ok(())) => return self.full_since = None,
+                Some(Err(TrySendError::Full(_))) => {
+                    self.full_since.get_or_insert_with(Instant::now);
+                }
+                Some(Err(TrySendError::Disconnected(_))) | None => {}
+            }
+        }
+        self.dropped += samples.len() as u64;
+        self.owed += samples.len() as u64;
+    }
+
+    /// Has the file hold silence for samples that were lost before they
+    /// reached the recorder (the capture buffer overflowed).
+    pub fn silence(&mut self, samples: u64) {
+        self.owed += samples;
+        self.settle();
+    }
+
+    /// Sends the silence that is still owed; whether nothing is left.
+    fn settle(&mut self) -> bool {
+        if self.owed == 0 {
+            return true;
+        }
+        match self.tx.as_ref().map(|tx| tx.try_send(Msg::Silence(self.owed))) {
+            Some(Ok(())) => self.owed = 0,
+            Some(Err(TrySendError::Full(_))) => {
                 self.full_since.get_or_insert_with(Instant::now);
             }
-            Err(TrySendError::Disconnected(_)) => self.dropped += samples.len() as u64,
+            Some(Err(TrySendError::Disconnected(_))) | None => {}
         }
+        self.owed == 0
     }
 
     /// The writer's error if its thread has stopped on its own (disk full,
@@ -271,26 +344,58 @@ fn open_file(rec_dir: &Path, path: &Path, info: &TakeInfo) -> io::Result<(bwavfi
         fs::create_dir_all(dir)?;
     }
     let file = File::create_new(path)?;
-    let sync_handle = file.try_clone()?;
-    let mut writer = WaveWriter::new(file, wave_fmt(info)).map_err(to_io)?;
-    writer.write_broadcast_metadata(&bext(info)).map_err(to_io)?;
-    writer.write_ixml(ixml(info).as_bytes()).map_err(to_io)?;
-    Ok((writer.audio_frame_writer().map_err(to_io)?, sync_handle))
+    let headers = || {
+        let sync_handle = file.try_clone()?;
+        let mut writer = WaveWriter::new(file, wave_fmt(info)).map_err(to_io)?;
+        writer.write_broadcast_metadata(&bext(info)).map_err(to_io)?;
+        writer.write_ixml(ixml(info).as_bytes()).map_err(to_io)?;
+        Ok((writer.audio_frame_writer().map_err(to_io)?, sync_handle))
+    };
+    headers().inspect_err(|_| {
+        // Leave no stub of a take behind (it would also use up the number).
+        // On a dead card this fails too; the first error is the one to report.
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// The writer thread's sign of life.
+struct Beat {
+    born: Instant,
+    ms: Arc<AtomicU64>,
+}
+
+impl Beat {
+    fn now(&self) {
+        self.ms.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 fn write_loop(
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<Msg>,
     mut frames_writer: bwavfile::AudioFrameWriter<File>,
     sync_handle: File,
     channels: usize,
     format: SampleFormat,
     path: PathBuf,
+    beat: &Beat,
 ) -> io::Result<TakeSummary> {
     let mut frames = 0u64;
     let mut last_sync = Instant::now();
+    let mut zeros = Vec::new();
     loop {
         match rx.recv_timeout(SYNC_EVERY) {
-            Ok(mut block) => {
+            Ok(Msg::Silence(samples)) => {
+                zeros.resize(SILENCE_FRAMES * channels, 0.0f32);
+                let mut left = samples as usize / channels;
+                while left > 0 {
+                    let n = left.min(SILENCE_FRAMES);
+                    frames_writer.write_frames(&zeros[..n * channels]).map_err(to_io)?;
+                    frames += n as u64;
+                    left -= n;
+                    beat.now();
+                }
+            }
+            Ok(Msg::Block(mut block)) => {
                 if format == SampleFormat::Int24 {
                     // Clip rather than wrap around: float input can exceed full
                     // scale, and even +1.0 is one step past the largest 24-bit value.
@@ -308,6 +413,7 @@ fn write_loop(
             sync_handle.sync_data()?;
             last_sync = Instant::now();
         }
+        beat.now();
     }
     frames_writer.end().map_err(to_io)?;
     note_rf64_frames(&sync_handle, frames)?;
@@ -338,23 +444,43 @@ fn note_rf64_frames(_file: &File, _frames: u64) -> io::Result<()> {
 
 /// The `fmt` chunk. Float is always written as WAVE_FORMAT_EXTENSIBLE: a
 /// plain float tag needs extra fields that bwavfile does not write.
+///
+/// Three or more channels are separate microphones, not a surround bed, so
+/// they get no speaker positions (mask 0). bwavfile's own constructor counts
+/// the channels by that mask, hence the chunk is filled in by hand.
 fn wave_fmt(info: &TakeInfo) -> WaveFmt {
-    let bits = info.format.bits();
-    let mask = match info.channels {
+    let (bits, n) = (info.format.bits(), info.channels);
+    let float = info.format == SampleFormat::Float32;
+    let mask = match n {
         1 => 0x4, // front centre
-        n => ((1u64 << n.min(MAX_CHANNELS)) - 1) as u32,
+        2 => 0x3, // front left and right
+        _ => 0,
     };
-    let mut fmt = WaveFmt::new_pcm_multichannel(info.sample_rate, bits, mask);
-    if info.format == SampleFormat::Float32 {
-        fmt.tag = WAVE_TAG_EXTENDED;
-        fmt.extended_format =
-            Some(WaveFmtExtended { valid_bits_per_sample: bits, channel_mask: mask, type_guid: WAVE_UUID_FLOAT });
+    if !float && n <= 2 {
+        return WaveFmt::new_pcm_multichannel(info.sample_rate, bits, mask);
     }
-    fmt
+    let bytes = bits / 8;
+    WaveFmt {
+        tag: WAVE_TAG_EXTENDED,
+        channel_count: n,
+        sample_rate: info.sample_rate,
+        bytes_per_second: u32::from(bytes) * info.sample_rate * u32::from(n),
+        block_alignment: bytes * n,
+        bits_per_sample: bits,
+        extended_format: Some(WaveFmtExtended {
+            valid_bits_per_sample: bits,
+            channel_mask: mask,
+            type_guid: if float { WAVE_UUID_FLOAT } else { WAVE_UUID_PCM },
+        }),
+    }
 }
 
+/// Keeps an I/O error as it is ("No space left on device"), with its kind.
 fn to_io(e: bwavfile::Error) -> io::Error {
-    io::Error::other(format!("{e:?}"))
+    match e {
+        bwavfile::Error::IOError(e) => e,
+        other => io::Error::other(format!("{other:?}")),
+    }
 }
 
 fn bext(info: &TakeInfo) -> Bext {
@@ -475,6 +601,23 @@ mod tests {
         Recorder::start(dir, info)?.wait_open(Instant::now() + Duration::from_secs(5))
     }
 
+    /// A recorder without a thread or a file, for tests that supply their own.
+    fn bare(tx: Option<SyncSender<Msg>>, handle: Option<JoinHandle<io::Result<TakeSummary>>>) -> Recorder {
+        Recorder {
+            path: "x".into(),
+            tx,
+            handle,
+            dropped: 0,
+            owed: 0,
+            full_since: None,
+            opened: mpsc::channel().1,
+            is_open: false,
+            born: Instant::now(),
+            beat_ms: Arc::default(),
+            stopping_since: None,
+        }
+    }
+
     fn info(take: u32) -> TakeInfo {
         TakeInfo {
             take,
@@ -582,6 +725,63 @@ mod tests {
     }
 
     #[test]
+    fn more_than_two_channels_get_no_speaker_positions() {
+        for format in [SampleFormat::Int24, SampleFormat::Float32] {
+            let fmt = wave_fmt(&TakeInfo { format, channels: 4, ..info(1) });
+            assert_eq!(fmt.extended_format.unwrap().channel_mask, 0);
+            assert_eq!((fmt.channel_count, fmt.block_alignment), (4, 4 * format.bits() / 8));
+        }
+        let stereo = wave_fmt(&info(1));
+        assert_eq!((stereo.tag, stereo.channel_count), (1, 2));
+    }
+
+    /// What the writer could not take is replaced by silence of the same
+    /// length, so the audio after it keeps its place against the timecode.
+    #[test]
+    fn dropped_blocks_are_owed_as_silence() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut rec = bare(Some(tx), None);
+        rec.write(&[0.5; 100]); // queued
+        rec.write(&[0.5; 30]); // dropped: the queue is full
+        rec.silence(20); // lost before the recorder
+        assert_eq!((rec.dropped, rec.owed), (30, 50));
+        assert!(matches!(rx.recv().unwrap(), Msg::Block(b) if b.len() == 100));
+        // The silence goes first, as soon as there is room.
+        rec.silence(0);
+        assert_eq!(rec.owed, 0);
+        assert!(matches!(rx.recv().unwrap(), Msg::Silence(50)));
+        rec.write(&[0.25; 10]);
+        assert!(matches!(rx.recv().unwrap(), Msg::Block(b) if b.len() == 10));
+        assert_eq!(rec.dropped, 30);
+    }
+
+    #[test]
+    fn silence_takes_its_place_in_the_file() {
+        let dir = temp_dir("silence");
+        let path = dir.join("t.wav");
+        fs::create_dir_all(&dir).unwrap();
+        let take = TakeInfo { channels: 1, track_names: vec!["x".into()], ..info(1) };
+        let (frames_writer, sync_handle) = open_file(&dir, &path, &take).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        tx.send(Msg::Block(vec![0.5; 100])).unwrap();
+        tx.send(Msg::Silence(5000)).unwrap();
+        tx.send(Msg::Block(vec![0.25; 10])).unwrap();
+        drop(tx);
+        let beat = Beat { born: Instant::now(), ms: Arc::default() };
+        let summary = write_loop(rx, frames_writer, sync_handle, 1, SampleFormat::Int24, path.clone(), &beat).unwrap();
+        assert_eq!(summary.frames, 5110);
+
+        let r = WaveReader::open(&path).unwrap();
+        let mut frames = r.audio_frame_reader().unwrap();
+        let mut buf = vec![0i32; 5110];
+        frames.read_frames(&mut buf).unwrap();
+        assert!(buf[..100].iter().all(|&s| s > 0));
+        assert!(buf[100..5100].iter().all(|&s| s == 0), "silence where audio was lost");
+        assert!(buf[5100..].iter().all(|&s| s > 0));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn healthy_writer_reports_no_failure() {
         let dir = temp_dir("healthy");
         let mut rec = start(&dir, info(2)).unwrap();
@@ -601,15 +801,7 @@ mod tests {
             drop(rx);
             Err(io::Error::other("released"))
         });
-        let mut rec = Recorder {
-            path: "x".into(),
-            tx: Some(tx),
-            handle: Some(handle),
-            dropped: 0,
-            full_since: None,
-            opened: mpsc::channel().1,
-            stopping_since: None,
-        };
+        let mut rec = bare(Some(tx), Some(handle));
         rec.write(&[0.0; 4]);
         rec.write(&[0.0; 4]);
         assert_eq!(rec.dropped, 4);
@@ -629,15 +821,7 @@ mod tests {
             let _ = hang.recv();
             Ok(TakeSummary { path: "x".into(), frames: 7 })
         });
-        let mut rec = Recorder {
-            path: "x".into(),
-            tx: None,
-            handle: Some(handle),
-            dropped: 0,
-            full_since: None,
-            opened: mpsc::channel().1,
-            stopping_since: None,
-        };
+        let mut rec = bare(None, Some(handle));
         rec.begin_stop();
         assert!(rec.stopped().is_none());
         drop(release);
@@ -679,7 +863,7 @@ mod tests {
             let block: Vec<f32> = (0..480_000).flat_map(|i| [(i % 960) as f32 / 1920.0, -0.25]).collect();
             let blocks = 4_500_000_000 / (block.len() as u64 * format.bytes());
             for _ in 0..blocks {
-                tx.send(block.clone()).unwrap();
+                tx.send(Msg::Block(block.clone())).unwrap();
             }
             drop(tx);
             let done = loop {

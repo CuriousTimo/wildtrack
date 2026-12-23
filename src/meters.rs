@@ -28,7 +28,16 @@ pub struct Meter {
     hold_db: f32,
     hold_left: Duration,
     clip_left: Duration,
+    /// A clip since the last `finish`.
+    clip_new: bool,
+    /// The last reading that had samples, and how long ago that was.
+    last: Option<Reading>,
+    empty_for: Duration,
 }
+
+/// Ticks can come faster than audio blocks. Without samples the last
+/// reading stands for this long before the meter reads silence.
+const KEEP_READING: Duration = Duration::from_millis(250);
 
 impl Default for Meter {
     fn default() -> Self {
@@ -39,6 +48,9 @@ impl Default for Meter {
             hold_db: FLOOR_DB,
             hold_left: Duration::ZERO,
             clip_left: Duration::ZERO,
+            clip_new: false,
+            last: None,
+            empty_for: Duration::ZERO,
         }
     }
 }
@@ -54,12 +66,28 @@ impl Meter {
         self.count += 1;
         self.peak = self.peak.max(a);
         if a >= CLIP_LEVEL {
-            self.clip_left = CLIP_LATCH;
+            self.clip_new = true;
         }
     }
 
     /// Closes the window of `dt` and returns the reading for it.
     pub fn finish(&mut self, dt: Duration) -> Reading {
+        // The latch starts when the clip is first shown, however long the
+        // window was in which it happened.
+        if std::mem::take(&mut self.clip_new) {
+            self.clip_left = CLIP_LATCH;
+        } else {
+            self.clip_left = self.clip_left.saturating_sub(dt);
+        }
+        if self.count == 0 {
+            self.empty_for += dt;
+            if let Some(last) = self.last.as_ref().filter(|_| self.empty_for < KEEP_READING) {
+                return Reading { clipped: self.clip_left > Duration::ZERO, ..last.clone() };
+            }
+        } else {
+            self.empty_for = Duration::ZERO;
+        }
+        let had_samples = self.count > 0;
         let rms = if self.count == 0 { 0.0 } else { (self.sum_sq / self.count as f64).sqrt() as f32 };
         let peak_db = to_db(self.peak);
         if peak_db >= self.hold_db {
@@ -76,10 +104,10 @@ impl Meter {
             peak_hold_db: self.hold_db,
             clipped: self.clip_left > Duration::ZERO,
         };
-        self.clip_left = self.clip_left.saturating_sub(dt);
         self.sum_sq = 0.0;
         self.count = 0;
         self.peak = 0.0;
+        self.last = had_samples.then(|| reading.clone());
         reading
     }
 }
@@ -115,12 +143,34 @@ mod tests {
         m.add(1.0 / 2.0);
         m.finish(TICK);
         // Quiet afterwards: hold stays for 1.5 s, then falls 20 dB/s.
+        m.add(0.0);
         let mut r = m.finish(TICK);
         assert!((r.peak_hold_db + 6.02).abs() < 0.1);
         for _ in 0..40 {
+            m.add(0.0);
             r = m.finish(TICK); // 1.6 s
         }
         assert!(r.peak_hold_db < -6.5 && r.peak_hold_db > -10.0, "{}", r.peak_hold_db);
+    }
+
+    #[test]
+    fn a_tick_without_samples_keeps_the_reading_briefly() {
+        let mut m = Meter::default();
+        m.add(0.5);
+        let first = m.finish(TICK);
+        assert_eq!(m.finish(TICK), first, "no block arrived in this tick");
+        for _ in 0..10 {
+            m.finish(TICK);
+        }
+        assert_eq!(m.finish(TICK).peak_db, FLOOR_DB, "the stream has stopped");
+    }
+
+    #[test]
+    fn a_clip_in_a_long_tick_is_still_shown_for_two_seconds() {
+        let mut m = Meter::default();
+        m.add(1.0);
+        assert!(m.finish(Duration::from_secs(5)).clipped);
+        assert!(m.finish(TICK).clipped);
     }
 
     #[test]

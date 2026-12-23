@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::eventlog::EventLog;
 use crate::state::{Command, Level, Snapshot, Source};
 
 /// How often the core runs.
@@ -42,22 +43,35 @@ pub struct Engine {
 impl Engine {
     /// Starts the thread. `make` builds the core there, because audio
     /// streams must stay on the thread that opened them; `starting` is shown
-    /// until the core's first tick.
-    pub fn spawn<S: Source>(make: impl FnOnce() -> S + Send + 'static, starting: Snapshot) -> io::Result<Self> {
+    /// until the core's first tick. Every event also goes to `log`.
+    pub fn spawn<S: Source>(
+        make: impl FnOnce() -> S + Send + 'static,
+        starting: Snapshot,
+        log: Option<EventLog>,
+    ) -> io::Result<Self> {
         let view = Arc::new(starting);
         let shared = Arc::new(Mutex::new(Published { seq: 0, at: Instant::now(), snap: view.clone() }));
         let (commands, rx) = mpsc::channel();
         let publisher = shared.clone();
-        let thread = std::thread::Builder::new().name("engine".into()).spawn(move || run(make(), &rx, &publisher))?;
+        let thread =
+            std::thread::Builder::new().name("engine".into()).spawn(move || run(make(), &rx, &publisher, log))?;
         Ok(Self { shared, commands: Some(commands), thread: Some(thread), view, seen: 0, reported_dead: false })
     }
 }
 
-fn run(mut core: impl Source, commands: &mpsc::Receiver<Command>, shared: &Mutex<Published>) {
+fn run(
+    mut core: impl Source,
+    commands: &mpsc::Receiver<Command>,
+    shared: &Mutex<Published>,
+    mut log: Option<EventLog>,
+) {
     let mut next = Instant::now();
     loop {
         // The copy is made outside the lock, which is held for a swap only.
         let snap = Arc::new(core.snapshot().clone());
+        if let Some(log) = log.as_mut() {
+            log.note(&snap);
+        }
         {
             let mut p = shared.lock().unwrap_or_else(PoisonError::into_inner);
             *p = Published { seq: p.seq + 1, at: Instant::now(), snap };
@@ -68,8 +82,14 @@ fn run(mut core: impl Source, commands: &mpsc::Receiver<Command>, shared: &Mutex
             match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => core.command(cmd),
                 Err(RecvTimeoutError::Timeout) => break,
-                // Every handle is gone: stop. Dropping the core finishes its takes.
-                Err(RecvTimeoutError::Disconnected) => return,
+                // Every handle is gone: stop, and keep the last events.
+                Err(RecvTimeoutError::Disconnected) => {
+                    core.finish();
+                    if let Some(log) = log.as_mut() {
+                        log.note(core.snapshot());
+                    }
+                    return;
+                }
             }
             if Instant::now() >= next {
                 break; // commands never hold up a tick
@@ -167,7 +187,7 @@ mod tests {
         let mut snap = Demo::new().snapshot().clone();
         snap.next_take = 0;
         let starting = snap.clone();
-        let engine = Engine::spawn(move || Fake { snap, hang: h, dropped: d }, starting).unwrap();
+        let engine = Engine::spawn(move || Fake { snap, hang: h, dropped: d }, starting, None).unwrap();
         (engine, hang, dropped)
     }
 
