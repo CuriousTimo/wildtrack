@@ -10,8 +10,14 @@ Wildtrack records isolated multi-track audio from a **DJI Mic Series Mobile Rece
 
 1. **Audio in + Deity TC-1 (wired LTC).** Capture DJI USB audio together with LTC from the TC-1 on the Base Board's RK809 mic input. Decode the LTC into a running SMPTE clock.
 2. **Bluetooth timecode with the UltraSync BLUE.** Use the BLE GATT handshake and notifications from the UltraSync BLUE to keep a freewheeling SMPTE clock.
+3. **Terminal UI over SSH for testing and debugging.** A clear full-screen TUI (`ratatui` + `crossterm`) shown when you log in over SSH. It has:
+   - per-channel peak/RMS meters with clip indicators
+   - the LTC and BLE timecode next to each other, with lock state, fps and the offset between them
+   - DJI receiver status (Stereo mode, gain, TX battery, RF link)
+   - device and connection state, and a scrolling event log
+   It reads the same lock-free state as the later hardware display, so it never blocks the audio thread.
 
-Everything else waits until these two work on hardware: the BWF writer, the display/UI, the buttons and the systemd service.
+Everything else waits until these work on hardware: the BWF writer, the hardware display, the buttons and the systemd service.
 
 ---
 
@@ -83,6 +89,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 
 - [ ] **1. Audio + LTC:** ALSA capture of the DJI receiver (Stereo mode via `rusb`) and of the RK809 mic input. Decode TC-1 LTC into a SMPTE clock tied to sample counts.
 - [ ] **2. BLE timecode:** `btleplug` connection to the UltraSync BLUE, the handshake, and a freewheeling SMPTE clock.
-- [ ] 3. BWF disk writer with `bext` + `iXML`.
-- [ ] 4. Display + GPIO buttons.
-- [ ] 5. systemd service, auto-reconnect polish, drift correction.
+- [ ] **3. SSH terminal UI:** `ratatui` dashboard with meters, both timecode sources, device status and an event log. Grows along with milestones 1 and 2.
+- [ ] 4. BWF disk writer with `bext` + `iXML`.
+- [ ] 5. Hardware display + GPIO buttons.
+- [ ] 6. systemd service, auto-reconnect polish, drift correction.
