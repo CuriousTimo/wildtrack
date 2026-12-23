@@ -227,7 +227,7 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
                 true => format!("port {}, every network interface", at.port()),
                 false => format!("http://{at}"),
             };
-            engine.remote().note(Level::Info, format!("Web GUI on {place}"));
+            engine.remote().note(Level::Info, format!("Web GUI on {place} (PIN: bottom right of this screen)"));
             // The PIN is shown, never logged.
             footer = Some(format!("web :{} PIN {pin}", at.port()));
             Some(web)

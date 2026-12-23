@@ -73,7 +73,34 @@ Every event is also written to `~/.local/state/wildtrack/events.log` (change wit
 
 ### Web GUI
 
-Add `--web` to serve the web GUI on port 8080 of every network interface (or `--web 192.168.4.1:8080` for one address). Open `http://<address of the Pi>:8080` in a browser and enter the PIN from the bottom right of the terminal UI; `--web-pin 2468` sets a fixed one. It is plain HTTP, meant for the recorder's own wifi. That wifi (an access point on the Pi) is not set up yet, so for now only use it on a network you trust.
+Add `--web` to serve the web GUI on port 8080 of every network interface (or `--web 192.168.4.1:8080` for one address). Open `http://<address of the Pi>:8080` in a browser and enter the PIN from the bottom right of the terminal UI; `--web-pin 2468` sets a fixed one. It is plain HTTP, meant for the recorder's own wifi, which comes next.
+
+### The recorder's own wifi
+
+The Pi makes a wifi network of its own, which the phone or tablet joins. `deploy.sh` has put the script on the Pi. Log in **over the network cable** and run:
+
+```sh
+cd ~/wildtrack/scripts
+sudo ./pi-wifi.sh check              # does the wifi driver offer it? changes nothing
+sudo ./pi-wifi.sh on --country NL    # starts it, now and at every boot; prints name and password
+```
+
+Then start the recorder so that the page is on that network only, not on the cable:
+
+```sh
+wildtrack --audio-device … --web 192.168.4.1:8080 --web-pin 2468
+```
+
+Join the network `Wildtrack` on the phone with the printed password and open `http://192.168.4.1:8080`. `sudo ./pi-wifi.sh status` shows the password again, `off` stops the network, and `--ssid` and `--password` choose your own.
+
+- **One radio.** While this wifi is on, the Pi is not on your home wifi. Use the cable for internet, or `off`: the Pi then goes back to a wifi network it knows. SSH also works over the new network: `ssh <user>@192.168.4.1`.
+- **Logged in over wifi?** Then `on` refuses, because it would cut you off. With `--over-wifi` it goes ahead: your login ends and you join the new network instead. If the network does not start, the Pi returns to the wifi it was on.
+- **5 GHz first** (channel 36 or 44), because the DJI microphones and Bluetooth use 2.4 GHz. If the board cannot do that, it falls back to 2.4 GHz and says so. `--band 5` or `--band 2.4` forces one. `--country` is the country you are in; it decides which channels are allowed.
+- **No internet on this network, on purpose.** The phone gets an address but no router and no DNS server, so that it can keep using mobile data next to it. If an Android phone cannot open the page, accept "stay connected without internet" or switch mobile data off for a moment.
+- **Internet is needed once:** the first `on` may install `iw`, `dnsmasq-base` and `wireless-regdb`.
+- The script needs an image that uses NetworkManager. It stops with a message if there is none.
+
+**Tested** in a Debian 12 virtual machine with simulated wifi, not on the board: joining, a wrong password, the web GUI, a reboot, and falling back when a channel or the whole network fails. Which wifi chip the CM4 has, and whether its driver can really do this, is still **unverified**; real phones are untested too.
 
 ## 5. Tonight's test plan
 
@@ -94,6 +121,8 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 | D10: input lost | During a take, unplug the DJI receiver, wait for `INPUT LOST`, plug it back in | The take is closed and a new take starts by itself when the receiver is back. Press `r` while waiting to cancel that. |
 | D10: Resolve | Copy the take to the Mac, import it into DaVinci Resolve next to Ninja V footage of the same moment, then *Auto Sync Audio → Based on Timecode* | The clip's start TC matches the event log; it lines up with the video. Track names come from the TX names. |
 | D3: long run | `wildtrack capture -d <DJI> -b 128 -s 1800` | 30 minutes, `CLEAN`. If not, try `-b 256`. |
+| D16: own wifi | Over the cable: `sudo ./pi-wifi.sh check`, then `on --country NL`; start the live UI with `--web 192.168.4.1:8080` | `check` ends with `access point mode is offered`, `status` shows channel 36 or 44. The phone joins and the page is live. With a take running, watch the events for lost audio. |
+| D16: wifi and BLE | With the wifi on, run `wildtrack ble scan` | The UltraSync BLUE still shows up: wifi and Bluetooth probably share one chip. |
 | D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |
 
 For `-d` / `--audio-device` / `--ltc-device`, give the device's **id** as `wildtrack devices` prints it (for example `hw:CARD=Receiver,DEV=0`, or just its start `hw:CARD=Receiver`), or any part of its name. On Linux one card shows up several times under the same name (`hw:`, `plughw:`, `sysdefault:`, …); only the id tells them apart, and a name picks the first one listed. Use the `hw:` id. If it offers 16-bit only (the events say so), use the `plughw:` id of the same card: ALSA then converts packed 24-bit, which the audio library cannot open directly.
@@ -103,4 +132,5 @@ For `-d` / `--audio-device` / `--ltc-device`, give the device's **id** as `wildt
 - **`no USB permission` for the DJI receiver:** run `pi-setup.sh` again, log out and back in, and replug the receiver.
 - **Drops or gaps in `capture`:** use a bigger buffer (`-b 256`), and check `ulimit -r`. Without RT rights the audio thread runs at normal priority.
 - **`no real-time priority` in the events:** log out and back in after `pi-setup.sh`; check `ulimit -r` (95) and `groups` (`audio`).
+- **The own wifi does not start:** `journalctl -u NetworkManager -u wpa_supplicant -n 60`, and `sudo ./pi-wifi.sh on --band 2.4` to rule out 5 GHz. If `check` says the driver does not offer access point mode, a USB wifi adapter that does can be used with `--interface`.
 - **LTC not found:** check the channel (`-c 1` or `-c 2`) and the level. On a mic input, LTC from the TC-1 `A-OUT` may need a lower mic gain in `alsamixer`.

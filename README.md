@@ -36,7 +36,7 @@ wildtrack --audio-device Receiver --web      # on the recorder: every network in
 
 `--web` serves one page that shows the same state as the terminal UI, live, in a browser on a phone, tablet or laptop: timecode, levels, destinations, devices and events, with **REC** (one tap), **STOP** (hold for a second) and **MARK**. The page asks for a **PIN** first. It is shown at the bottom right of the terminal UI; without `--web-pin <digits>` a new random one is made at every start. A wrong PIN costs waiting time, doubling up to a minute.
 
-- The web GUI is off unless `--web` is given. It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. Setting up that wifi on the Orange Pi is not done yet.
+- The web GUI is off unless `--web` is given. It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. `scripts/pi-wifi.sh` sets that wifi up on the Orange Pi: see [docs/PI-SETUP.md](docs/PI-SETUP.md#the-recorders-own-wifi).
 - A browser can never hold up a take. The page only reads what the recorder publishes; a page that cannot keep up is dropped, and at most 8 pages are open at once.
 - When the link is lost, the page says so within 1.5 s, shows the last known state as such and disables its buttons. Commands are never queued.
 - Who started, stopped or marked from a browser is in the events, with the address it came from.

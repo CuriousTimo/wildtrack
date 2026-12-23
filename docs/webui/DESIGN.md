@@ -257,9 +257,12 @@ Left out on purpose: listening in the browser, file download, changing settings 
 
 `Referrer-Policy: no-referrer` makes a browser send `Origin: null` with our own PIN form, which the origin check then refuses. The policy is `same-origin`.
 
+**The recorder's own wifi (decision 1)**
+
+`scripts/pi-wifi.sh`, a NetworkManager access point on `192.168.4.1`; use and limits are in [PI-SETUP.md](../PI-SETUP.md#the-recorders-own-wifi). Choices: 5 GHz before 2.4 GHz (the DJI microphones and Bluetooth are on 2.4), WPA2 with AES only (drivers on these boards may not do WPA3 as an access point), and no router or DNS server for the phones, so they keep their own internet. That last one is meant to remove the "phone loses internet" drawback of section 8; it is not yet tested on real phones. The simulation showed everything except what matters most: whether the board's chip and driver can do it.
+
 **Not built**
 
-- The recorder's own wifi (decision 1). Until then: a network you trust.
 - Cancelling the automatic resume from the page. `start_record` is refused while the recorder waits for its input; the terminal's `r` cancels.
 - A limit on connections that never finish their HTTP request. Acceptable behind the wifi password, not on an open network.
 - Sessions do not survive a restart of the recorder: the PIN is asked again.
