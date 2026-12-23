@@ -27,6 +27,23 @@ cargo run -- --demo
 
 This runs the SSH dashboard with simulated devices; it works in any terminal of at least 80×24. Keys: `r` rec/stop, `m` mark, `q` quit. To simulate a dropout: `l` LTC, `b` UltraSync BLE, `u` unplug the DJI receiver.
 
+## Web GUI
+
+```sh
+cargo run -- --demo --web 127.0.0.1:8080     # try it on this computer: http://127.0.0.1:8080
+wildtrack --audio-device Receiver --web      # on the recorder: every network interface, port 8080
+```
+
+`--web` serves one page that shows the same state as the terminal UI, live, in a browser on a phone, tablet or laptop: timecode, levels, destinations, devices and events, with **REC** (one tap), **STOP** (hold for a second) and **MARK**. The page asks for a **PIN** first. It is shown at the bottom right of the terminal UI; without `--web-pin <digits>` a new random one is made at every start. A wrong PIN costs waiting time, doubling up to a minute.
+
+- The web GUI is off unless `--web` is given. It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. Setting up that wifi on the Orange Pi is not done yet.
+- A browser can never hold up a take. The page only reads what the recorder publishes; a page that cannot keep up is dropped, and at most 8 pages are open at once.
+- When the link is lost, the page says so within 1.5 s, shows the last known state as such and disables its buttons. Commands are never queued.
+- Who started, stopped or marked from a browser is in the events, with the address it came from.
+- Not there: listening in, downloading files, changing settings, and cancelling the automatic resume after a lost input (that is `r` in the terminal UI).
+
+Design, message format and decisions: [docs/webui/DESIGN.md](docs/webui/DESIGN.md). The page is `src/web/page.html`, built into the binary.
+
 ## Orange Pi
 
 Setup, deploy and tonight's test plan: [docs/PI-SETUP.md](docs/PI-SETUP.md). The OS goes on the eMMC; recordings go to microSD or USB.
@@ -168,7 +185,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 ## Coding rules
 
 1. **Real-time safety:** inside the audio callbacks, never allocate memory, lock a mutex, touch the disk or log. Use lock-free SPSC ring buffers (`ringbuf`) to hand data to other threads.
-2. **The recorder never waits for a user interface.** An engine thread (`src/engine.rs`) owns the recorder, ticks it every 20 ms and publishes copies of its state; the terminal UI (and later the web UI) only reads the latest copy and queues commands. A hung SSH session cannot cost audio, and a screen showing state older than a second says so. Disk and storage calls run on their own threads for the same reason.
+2. **The recorder never waits for a user interface.** An engine thread (`src/engine.rs`) owns the recorder, ticks it every 20 ms and publishes copies of its state; the terminal UI and the web GUI only read the latest copy and queue commands. A hung SSH session or a slow browser cannot cost audio, and a screen showing state older than a second says so. Disk and storage calls run on their own threads for the same reason.
 3. **Resilience:** reconnect over BLE automatically and freewheel meanwhile. Detect DJI receiver detach/attach and re-apply Stereo mode.
 4. **Service:** take CLI flags (`--audio-device`, `--rec-dir`, `--headless`, …) and ship a systemd unit that boots into standby in under 10 seconds.
 
@@ -179,7 +196,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - [ ] **Phase 1, audio + LTC:** base setup, LTC chain test, capture, DJI control, LTC decoder, TUI on live data (D1–D6).
 - [x] SSH terminal UI with simulated devices (`--demo`).
 - [ ] **Phase 2, BLE timecode:** protocol capture, BLE client, TUI on live data (D7–D9).
-- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction, UltraSync emulation (D10–D15).
+- [ ] Later: BWF writer, monitoring, display + buttons, systemd, drift correction, UltraSync emulation (D10–D15), web GUI (D16).
 
 Deliverables with acceptance criteria and open decisions: [docs/DELIVERABLES.md](docs/DELIVERABLES.md).
 

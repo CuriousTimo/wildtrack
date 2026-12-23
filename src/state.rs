@@ -37,6 +37,8 @@ pub struct Snapshot {
     pub ble_link: BleLink,
     /// Recording destinations (one per `--rec-dir`).
     pub destinations: Vec<DestStatus>,
+    /// How the last take ended; `None` until one has, and while one runs.
+    pub last_end: Option<TakeEnd>,
     pub events: VecDeque<Event>,
     /// Events pushed so far, including those no longer in `events`.
     pub events_total: u64,
@@ -52,6 +54,26 @@ pub struct Recording {
     pub started: Instant,
     /// Audio was lost during this take (dropped samples or input gaps).
     pub holes: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TakeEnd {
+    pub take: u32,
+    pub why: EndWhy,
+    pub length: std::time::Duration,
+    pub at: NaiveTime,
+    /// Destinations (paths) the take is not complete on.
+    pub incomplete: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndWhy {
+    /// Someone stopped it.
+    User,
+    /// The audio input went away.
+    InputLost,
+    /// Every destination failed.
+    NoDestination,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +117,11 @@ pub struct TcSource {
     pub rate_assumed: bool,
     /// How long the source has been freewheeling.
     pub free_secs: Option<u64>,
+    /// Where the source is, more exactly than `timecode`: frames since
+    /// midnight (with a fraction) at a moment. A front end that draws the
+    /// timecode itself runs on from this at `rate`.
+    pub position: Option<(Instant, f64)>,
+    pub drop_frame: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +213,15 @@ impl Snapshot {
 /// User actions the UI forwards to the backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// One key for both, as on the terminal. With several screens it is
+    /// unsafe: two people pressing stop together would stop and start again.
     ToggleRecord,
+    /// Refused while a take runs.
+    StartRecord,
+    /// Refused unless this take is the one running.
+    StopRecord {
+        take: u32,
+    },
     Mark,
     /// The screen this program was started from is gone.
     TerminalLost,
@@ -201,9 +236,15 @@ pub enum Fault {
     Dji,
 }
 
+/// Whether a command was carried out (with a detail worth showing, such as
+/// the timecode of a mark), or why not, in words for the user.
+pub type Reply = Result<Option<String>, String>;
+
 pub trait Source {
     fn snapshot(&mut self) -> &Snapshot;
-    fn command(&mut self, cmd: Command);
+    fn command(&mut self, cmd: Command) -> Reply;
+    /// Adds a line to the event list on behalf of a front end.
+    fn note(&mut self, _level: Level, _text: String) {}
     /// Called once before the program ends: finish what is being written.
     /// May take a few seconds, never much longer.
     fn finish(&mut self) {}
@@ -222,6 +263,8 @@ mod tests {
             rate: FrameRate::FPS_25,
             rate_assumed: false,
             free_secs: None,
+            position: None,
+            drop_frame: false,
         }
     }
 
@@ -250,6 +293,7 @@ mod tests {
             audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false },
             ble_link: BleLink { connected: false, rssi_dbm: None },
             destinations: Vec::new(),
+            last_end: None,
             events: VecDeque::new(),
             events_total: 0,
             demo: true,

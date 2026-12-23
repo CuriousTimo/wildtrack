@@ -8,13 +8,16 @@
 //! the latest copy and queues commands.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tokio::sync::oneshot;
+
 use crate::eventlog::EventLog;
-use crate::state::{Command, Level, Snapshot, Source};
+use crate::state::{Command, Level, Reply, Snapshot, Source};
 
 /// How often the core runs.
 const TICK: Duration = Duration::from_millis(20);
@@ -22,6 +25,8 @@ const TICK: Duration = Duration::from_millis(20);
 const STALLED_AFTER: Duration = Duration::from_secs(1);
 /// How long quitting waits for the core to finish its files.
 const QUIT_WITHIN: Duration = Duration::from_secs(15);
+/// A command older than this is refused instead of carried out.
+const COMMAND_MAX_AGE: Duration = Duration::from_secs(2);
 
 struct Published {
     seq: u64,
@@ -29,15 +34,65 @@ struct Published {
     snap: Arc<Snapshot>,
 }
 
-/// A user interface's handle on the engine thread.
+/// What a front end sends to the core.
+enum Request {
+    Command {
+        cmd: Command,
+        sent: Instant,
+        /// Who asked, when it was not the recorder's own screen; goes into the event list.
+        from: Option<String>,
+        reply: Option<oneshot::Sender<Reply>>,
+    },
+    Note(Level, String),
+}
+
+/// The handle of the screen the program was started from. Dropping it
+/// stops the engine.
 pub struct Engine {
-    shared: Arc<Mutex<Published>>,
-    commands: Option<mpsc::Sender<Command>>,
+    remote: Remote,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// The state this handle last handed out.
     view: Arc<Snapshot>,
     seen: u64,
     reported_dead: bool,
+}
+
+/// A handle for any further front end (the web server): the latest state
+/// and a way to send commands. Holding one does not keep the engine alive.
+#[derive(Clone)]
+pub struct Remote {
+    shared: Arc<Mutex<Published>>,
+    commands: mpsc::Sender<Request>,
+}
+
+impl Remote {
+    /// The latest published state, its number and when it was published.
+    /// Never waits for the core.
+    pub fn latest(&self) -> (u64, Instant, Arc<Snapshot>) {
+        let p = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (p.seq, p.at, p.snap.clone())
+    }
+
+    /// Whether the state published at `at` is too old to pass for live.
+    pub fn is_stalled(at: Instant) -> bool {
+        at.elapsed() >= STALLED_AFTER
+    }
+
+    /// Sends a command on behalf of `from`; the answer comes when the core
+    /// has dealt with it, or never when the engine has stopped (the receiver
+    /// then errors).
+    pub fn ask(&self, cmd: Command, from: &str) -> oneshot::Receiver<Reply> {
+        let (reply, answer) = oneshot::channel();
+        let from = Some(from.to_string());
+        let _ = self.commands.send(Request::Command { cmd, sent: Instant::now(), from, reply: Some(reply) });
+        answer
+    }
+
+    /// Adds a line to the event list.
+    pub fn note(&self, level: Level, text: impl Into<String>) {
+        let _ = self.commands.send(Request::Note(level, text.into()));
+    }
 }
 
 impl Engine {
@@ -52,21 +107,30 @@ impl Engine {
         let view = Arc::new(starting);
         let shared = Arc::new(Mutex::new(Published { seq: 0, at: Instant::now(), snap: view.clone() }));
         let (commands, rx) = mpsc::channel();
-        let publisher = shared.clone();
-        let thread =
-            std::thread::Builder::new().name("engine".into()).spawn(move || run(make(), &rx, &publisher, log))?;
-        Ok(Self { shared, commands: Some(commands), thread: Some(thread), view, seen: 0, reported_dead: false })
+        let stop = Arc::new(AtomicBool::new(false));
+        let (publisher, stopping) = (shared.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("engine".into())
+            .spawn(move || run(make(), &rx, &publisher, &stopping, log))?;
+        let remote = Remote { shared, commands };
+        Ok(Self { remote, stop, thread: Some(thread), view, seen: 0, reported_dead: false })
+    }
+
+    /// A handle for another front end.
+    pub fn remote(&self) -> Remote {
+        self.remote.clone()
     }
 }
 
 fn run(
     mut core: impl Source,
-    commands: &mpsc::Receiver<Command>,
+    commands: &mpsc::Receiver<Request>,
     shared: &Mutex<Published>,
+    stop: &AtomicBool,
     mut log: Option<EventLog>,
 ) {
     let mut next = Instant::now();
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         // The copy is made outside the lock, which is held for a swap only.
         let snap = Arc::new(core.snapshot().clone());
         if let Some(log) = log.as_mut() {
@@ -78,34 +142,55 @@ fn run(
         }
         // A late tick is not made up for: the next one is a full period away.
         next = (next + TICK).max(Instant::now());
-        loop {
+        // Commands never hold up a tick.
+        while Instant::now() < next && !stop.load(Ordering::Relaxed) {
             match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Ok(cmd) => core.command(cmd),
+                Ok(request) => handle(&mut core, request),
                 Err(RecvTimeoutError::Timeout) => break,
-                // Every handle is gone: stop, and keep the last events.
-                Err(RecvTimeoutError::Disconnected) => {
-                    core.finish();
-                    if let Some(log) = log.as_mut() {
-                        log.note(core.snapshot());
-                    }
-                    return;
-                }
-            }
-            if Instant::now() >= next {
-                break; // commands never hold up a tick
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+    // Asked to stop: finish the files and keep the last events.
+    core.finish();
+    if let Some(log) = log.as_mut() {
+        log.note(core.snapshot());
+    }
+}
+
+fn handle(core: &mut impl Source, request: Request) {
+    let (cmd, sent, from, reply) = match request {
+        Request::Note(level, text) => return core.note(level, text),
+        Request::Command { cmd, sent, from, reply } => (cmd, sent, from, reply),
+    };
+    // A command that had to wait is not carried out: a late STOP could hit
+    // something other than what the user saw.
+    let answer = match sent.elapsed() > COMMAND_MAX_AGE {
+        true => Err("The recorder was busy. Nothing was done.".to_string()),
+        false => core.command(cmd),
+    };
+    if let Some(from) = from {
+        let what = match cmd {
+            Command::StartRecord => "REC".to_string(),
+            Command::StopRecord { take } => format!("STOP T{take:03}"),
+            Command::Mark => "MARK".to_string(),
+            other => format!("{other:?}"),
+        };
+        match &answer {
+            Ok(_) => core.note(Level::Info, format!("{what} came from {from}")),
+            Err(why) => core.note(Level::Warn, format!("{what} from {from} refused: {why}")),
+        }
+    }
+    if let Some(reply) = reply {
+        let _ = reply.send(answer); // the asker may have gone
     }
 }
 
 impl Source for Engine {
     /// The latest published state. Never waits for the core.
     fn snapshot(&mut self) -> &Snapshot {
-        let (seq, at, latest) = {
-            let p = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            (p.seq, p.at, (p.seq != self.seen).then(|| p.snap.clone()))
-        };
-        if let Some(latest) = latest {
+        let (seq, at, latest) = self.remote.latest();
+        if seq != self.seen {
             self.view = latest;
             self.seen = seq;
         }
@@ -121,10 +206,11 @@ impl Source for Engine {
         &self.view
     }
 
-    fn command(&mut self, cmd: Command) {
-        if let Some(tx) = &self.commands {
-            let _ = tx.send(cmd); // a stopped engine shows as stalled
-        }
+    /// Queues the command; the screen sees its effect in the state.
+    fn command(&mut self, cmd: Command) -> Reply {
+        // A stopped engine shows as stalled.
+        let _ = self.remote.commands.send(Request::Command { cmd, sent: Instant::now(), from: None, reply: None });
+        Ok(None)
     }
 }
 
@@ -132,7 +218,7 @@ impl Drop for Engine {
     /// Stops the engine and waits, for a limited time, until the core has
     /// finished its files.
     fn drop(&mut self) {
-        self.commands = None;
+        self.stop.store(true, Ordering::Relaxed);
         let Some(thread) = self.thread.take() else { return };
         let deadline = Instant::now() + QUIT_WITHIN;
         while !thread.is_finished() && Instant::now() < deadline {
@@ -148,7 +234,7 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::demo::Demo;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     /// A core that counts its ticks in `next_take` and can hang or panic.
     struct Fake {
@@ -166,11 +252,17 @@ mod tests {
             &self.snap
         }
 
-        fn command(&mut self, cmd: Command) {
+        fn command(&mut self, cmd: Command) -> Reply {
             match cmd {
                 Command::Mark => self.snap.push_event(Level::Info, "marked"),
+                Command::StartRecord => return Err("no".into()),
                 _ => panic!("fake core failure"),
             }
+            Ok(Some("done".into()))
+        }
+
+        fn note(&mut self, level: Level, text: String) {
+            self.snap.push_event(level, text);
         }
     }
 
@@ -209,10 +301,41 @@ mod tests {
         let ticks = engine.snapshot().next_take;
         assert!((5..=12).contains(&ticks), "{ticks} ticks in 200 ms at 20 ms each");
         assert!(!engine.snapshot().stalled);
-        engine.command(Command::Mark);
+        let _ = engine.command(Command::Mark);
         assert!(wait_for(&mut engine, |s| s.events.iter().any(|e| e.text == "marked")));
         drop(engine);
         assert_eq!(dropped.load(Ordering::Relaxed), 1, "quitting waits for the core to wind down");
+    }
+
+    #[test]
+    fn another_front_end_gets_state_and_answers() {
+        let (engine, _, dropped) = fake();
+        let remote = engine.remote();
+        assert_eq!(remote.ask(Command::Mark, "web 10.0.0.2").blocking_recv().unwrap(), Ok(Some("done".into())));
+        assert_eq!(remote.ask(Command::StartRecord, "web 10.0.0.2").blocking_recv().unwrap(), Err("no".into()));
+        remote.note(Level::Info, "hello");
+        std::thread::sleep(Duration::from_millis(60));
+        let (seq, at, snap) = remote.latest();
+        assert!(seq > 0 && !Remote::is_stalled(at));
+        let texts: Vec<&str> = snap.events.iter().map(|e| e.text.as_str()).collect();
+        // Who asked is on record, also when it was refused.
+        for wanted in ["marked", "MARK came from web 10.0.0.2", "REC from web 10.0.0.2 refused: no", "hello"] {
+            assert!(texts.contains(&wanted), "{wanted:?} missing in {texts:?}");
+        }
+        // The other handle does not keep the engine going.
+        drop(engine);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(remote.ask(Command::Mark, "x").blocking_recv().is_err(), "no answer from a stopped engine");
+    }
+
+    #[test]
+    fn a_command_that_waited_too_long_is_not_carried_out() {
+        let mut core = Fake { snap: Demo::new().snapshot().clone(), hang: Arc::default(), dropped: Arc::default() };
+        let (reply, mut answer) = oneshot::channel();
+        let sent = Instant::now() - COMMAND_MAX_AGE - Duration::from_millis(10);
+        handle(&mut core, Request::Command { cmd: Command::Mark, sent, from: None, reply: Some(reply) });
+        assert!(answer.try_recv().unwrap().is_err());
+        assert!(!core.snap.events.iter().any(|e| e.text == "marked"));
     }
 
     #[test]
@@ -231,10 +354,10 @@ mod tests {
     #[test]
     fn a_crashed_core_is_reported() {
         let (mut engine, _, dropped) = fake();
-        engine.command(Command::ToggleRecord);
+        let _ = engine.command(Command::ToggleRecord);
         assert!(wait_for(&mut engine, |s| s.stalled));
         assert!(engine.snapshot().events.iter().any(|e| e.text.contains("stopped unexpectedly")));
         assert_eq!(dropped.load(Ordering::Relaxed), 1, "the core is dropped, which finishes its takes");
-        engine.command(Command::Mark);
+        let _ = engine.command(Command::Mark);
     }
 }

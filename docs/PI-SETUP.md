@@ -71,6 +71,10 @@ Without tmux a take is still safe: when the terminal goes away during a take, Wi
 
 Every event is also written to `~/.local/state/wildtrack/events.log` (change with `--log`), with date and time. Read it after a session, or follow it from a second login with `tail -f`.
 
+### Web GUI
+
+Add `--web` to serve the web GUI on port 8080 of every network interface (or `--web 192.168.4.1:8080` for one address). Open `http://<address of the Pi>:8080` in a browser and enter the PIN from the bottom right of the terminal UI; `--web-pin 2468` sets a fixed one. It is plain HTTP, meant for the recorder's own wifi. That wifi (an access point on the Pi) is not set up yet, so for now only use it on a network you trust.
+
 ## 5. Tonight's test plan
 
 Run these on the Pi, over SSH, in order. Each step maps to a deliverable.

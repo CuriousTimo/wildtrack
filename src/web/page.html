@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wildtrack</title>
+<!--
+  The Wildtrack web GUI: one file, nothing loaded from anywhere.
+  It began as docs/webui/mockup.html; the design is in docs/webui/DESIGN.md.
+  Script layout:
+    1. Transport  - the WebSocket to the recorder.
+    2. Client     - state, drawing, controls.
+-->
+<style>
+:root{
+  /* Two accents only. Red = recording, nothing else. Yellow = needs attention. */
+  --bg:#000; --ink:#f3f1ea; --mid:#aaa79d; --line:#45433d; --track:#23221f;
+  --red:#d4122a; --on-red:#fff; --warn:#ffd21f; --on-warn:#000;
+  --rule:1px;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  color-scheme:dark;
+}
+:root[data-theme="sun"]{
+  --bg:#fff; --ink:#000; --mid:#44423d; --line:#000; --track:#d9d7d0;
+  --red:#c2001c; --rule:2px;
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.35 var(--sans);
+  font-variant-numeric:tabular-nums;overscroll-behavior-y:none}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+h1,h2,p,ul,dl,dd{margin:0;padding:0}
+ul{list-style:none}
+[hidden]{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+/* ---------- frame ---------- */
+.app{max-width:760px;margin:0 auto;padding:0 14px calc(124px + env(safe-area-inset-bottom))}
+.app.rec::after{content:"";position:fixed;inset:0;border:5px solid var(--red);pointer-events:none;z-index:25}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px}
+.top h1{font-size:16px;font-weight:700}
+.link{margin-left:auto;font-size:15px;color:var(--mid);display:flex;align-items:center;gap:7px}
+.link i{width:9px;height:9px;background:var(--ink)}
+.link.bad{color:var(--ink);font-weight:700}
+.link.bad i{background:none;border:2px solid var(--ink)}
+#theme{min-height:44px;min-width:44px;font-size:15px;text-decoration:underline;text-underline-offset:3px;text-align:right}
+
+/* ---------- state block: solid = running, outline = idle, hatched = not known ---------- */
+.stick{position:sticky;top:0;z-index:20;background:var(--bg);padding:6px 0}
+.state{position:relative;overflow:hidden;border:3px solid var(--ink);border-radius:4px;padding:8px 14px;
+  min-height:76px;display:grid;grid-template-columns:auto 1fr;align-items:center;column-gap:14px}
+.state .word{font-size:34px;font-weight:800;line-height:1;display:flex;align-items:center;gap:10px}
+.state .word i{width:22px;height:22px;border:4px solid currentColor;border-radius:50%;flex:none}
+.state .right{text-align:right;line-height:1.1;position:relative}
+.state .take{font-size:18px;font-weight:700}
+.state .el{font-size:30px;font-weight:800}
+.state.on{background:var(--red);border-color:var(--red);color:var(--on-red)}
+.state.on .word i{background:currentColor}
+.state .hold{position:absolute;inset:0;background:#000;opacity:.45;transform:scaleX(0);transform-origin:left}
+.state .word,.state .right{z-index:1}
+.app.stale .state{background:repeating-linear-gradient(135deg,var(--track) 0 6px,var(--bg) 6px 14px);
+  border:3px dashed var(--ink);color:var(--ink)}
+.app.stale .state .word{font-size:20px}
+.app.stale .state .word i{display:none}
+.app.stale .state .word span,.app.stale .state .take,.app.stale .state .el{background:var(--bg);padding:2px 6px}
+.app.stale .state .el{font-size:17px;font-weight:700}
+
+/* ---------- alerts: hazard tape ---------- */
+.alerts{display:grid;gap:6px}
+.alerts:not(:empty){margin:4px 0 8px}
+.al{display:grid;grid-template-columns:14px 1fr auto;border-radius:4px;overflow:hidden;background:var(--warn);color:var(--on-warn)}
+.al::before{content:"";background:repeating-linear-gradient(135deg,#000 0 7px,var(--warn) 7px 14px)}
+.al div{padding:7px 10px;font-size:15px;line-height:1.25}
+.al b{display:block;font-size:17px}
+.al button{min-width:64px;min-height:44px;font-weight:700;text-decoration:underline;padding:0 12px}
+.al :focus-visible{outline-color:#000;outline-offset:-4px}
+:root[data-theme="sun"] .al{box-shadow:inset 0 0 0 2px #000}
+.al.big::before{background-size:auto}
+.al.big div{padding:12px 12px}
+.al.big b{font-size:22px;line-height:1.15;margin-bottom:4px}
+
+/* ---------- timecode ---------- */
+.tc{padding:8px 0 10px}
+.tc svg{display:block;width:100%;max-height:26vh;overflow:visible}
+.tc path{fill:none;stroke:var(--ink);stroke-width:2.5}
+.tc rect{fill:var(--ink)}
+.tcinfo{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:16px;flex-wrap:wrap}
+.tcinfo .src{font-weight:700}
+.tcinfo .fps{color:var(--mid)}
+.tc.free svg{border-bottom:8px solid;border-image:repeating-linear-gradient(135deg,var(--warn) 0 8px,#000 8px 16px) 8;padding-bottom:7px}
+.app.stale .tc path,.app.stale .tc rect{stroke:var(--mid)}
+.app.stale .tc rect{fill:var(--mid);stroke:none}
+
+.lk{font-size:14px;font-weight:800;padding:1px 7px;border-radius:3px;white-space:nowrap;border:2px solid var(--ink)}
+.lk.Locked{background:var(--ink);color:var(--bg)}
+.lk.Freewheel{background:var(--warn);color:var(--on-warn);border:2px dashed #000}
+.lk.NoSignal{background:none}
+.app.stale .lk{background:none;color:var(--mid);border:2px dashed var(--mid)}
+
+/* ---------- meters ---------- */
+.meters{border-top:var(--rule) solid var(--line);padding:8px 0 6px}
+.ch{padding:4px 0}
+.ch .cap{display:flex;align-items:baseline;gap:8px;font-size:15px;min-height:22px}
+.ch .nm{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ch .pk{margin-left:auto;color:var(--mid);white-space:nowrap}
+.ch .clip{font-weight:800;background:var(--ink);color:var(--bg);padding:0 6px;border-radius:3px;visibility:hidden}
+.ch.clipped .clip{visibility:visible}
+.bar{position:relative;height:20px;background:var(--track);overflow:hidden}
+.bar>*{position:absolute;top:0;bottom:0;left:0}
+.bar .p{width:100%;background:var(--mid);transform-origin:left;transform:scaleX(0)}
+.bar .r{width:100%;background:var(--ink);transform-origin:left;transform:scaleX(0)}
+.bar .hot{left:90%;right:0;background:repeating-linear-gradient(135deg,transparent 0 4px,var(--line) 4px 6px);opacity:.7}
+.bar .h{width:4px;background:var(--ink);left:0;box-shadow:0 0 0 2px var(--bg)}
+.bar .h.over{background:var(--warn);width:7px}
+.ch.minor .bar{height:9px}
+.ch.minor .nm{font-weight:400}
+.scale{position:relative;height:17px;font-size:12px;color:var(--mid)}
+.scale span{position:absolute;transform:translateX(-50%)}
+.scale span:last-child{transform:translateX(-100%)}
+.app.stale .bar,.ch.nosig .bar{background:repeating-linear-gradient(135deg,var(--track) 0 5px,var(--bg) 5px 12px)}
+.app.stale .bar>*,.ch.nosig .bar>*{visibility:hidden}
+
+/* ---------- detail sections ---------- */
+section h2{font-size:15px;font-weight:700;color:var(--mid);padding-bottom:4px}
+.sec{border-top:var(--rule) solid var(--line);padding:9px 0 11px}
+.app.stale .sec h2::after{content:" \2013  last known, may have changed"}
+.app.stale .sec .body{opacity:.62}
+.app.empty .side,.app.empty .meters,.app.empty .state .right{display:none}
+.row{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:4px 0;align-items:baseline}
+.row .a{min-width:0;overflow-wrap:anywhere}
+.row .b{text-align:right;white-space:nowrap}
+.row small{font-size:14px;color:var(--mid)}
+.badge{font-weight:800;font-size:14px}
+.badge.bad{background:var(--warn);color:var(--on-warn);padding:1px 6px;border-radius:3px}
+.badge.rec{background:var(--red);color:var(--on-red);padding:1px 6px;border-radius:3px}
+.srcrow{display:grid;grid-template-columns:42px 1fr auto;gap:0 10px;align-items:baseline;padding:4px 0}
+.srcrow .n{font-weight:700}
+.srcrow .t{font-size:19px;font-weight:700}
+.srcrow small{grid-column:2/4;color:var(--mid);font-size:14px}
+.bat{display:inline-block;width:30px;height:13px;border:2px solid var(--ink);border-radius:2px;margin-right:6px;vertical-align:-1px}
+.bat i{display:block;height:100%;background:var(--ink)}
+#events li{display:grid;grid-template-columns:66px 1fr;gap:8px;padding:4px 0;font-size:14px;line-height:1.35}
+#events time{color:var(--mid)}
+#events span{overflow-wrap:anywhere;min-width:0}
+#events b{margin-right:4px}
+#events .Warn b,#events .Error b{background:var(--warn);color:var(--on-warn);padding:0 5px;border-radius:3px}
+
+/* ---------- controls ---------- */
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:22;background:var(--bg);border-top:var(--rule) solid var(--line);
+  padding:10px 14px calc(12px + env(safe-area-inset-bottom));display:grid;grid-template-columns:1fr 1.7fr;gap:14px;
+  max-width:760px;margin:0 auto}
+.dock button{position:relative;overflow:hidden;min-height:88px;border-radius:8px;border:3px solid var(--ink);
+  font-size:24px;font-weight:800;line-height:1.1;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+.dock small{display:block;font-size:14px;font-weight:500;margin-top:4px;font-variant-numeric:tabular-nums}
+.dock span{position:relative}
+#mark:active{background:var(--ink);color:var(--bg)}
+#rec{touch-action:none}
+#rec i{display:inline-block;width:19px;height:19px;margin-right:9px;vertical-align:-1px;background:var(--red);border-radius:50%}
+#rec.stop{background:var(--ink);color:var(--bg)}
+#rec.stop i{background:var(--bg);border-radius:0}
+#rec .fill{position:absolute;inset:0;background:var(--mid);transform:scaleX(0);transform-origin:left}
+.dock button:disabled{border-style:dashed;background:none;color:var(--mid);border-color:var(--mid);cursor:not-allowed}
+.dock button:disabled i{background:var(--mid)}
+
+/* ---------- phone on its side ---------- */
+@media (orientation:landscape) and (max-height:500px){
+  .app{padding-bottom:84px}
+  .top{min-height:36px}.stick{padding:2px 0}
+  .state{min-height:50px;padding:4px 12px}
+  .state .word{font-size:26px}.state .el{font-size:24px}
+  .state .right{display:flex;justify-content:flex-end;align-items:baseline;gap:14px}
+  .tc svg{max-height:92px}
+  .dock{padding-top:6px;padding-bottom:6px}.dock button{min-height:60px;font-size:20px}
+}
+/* ---------- laptop, large tablet ---------- */
+@media (min-width:1000px) and (min-height:501px){
+  .app{max-width:1500px;padding:0 24px;height:max(100dvh,560px);
+    display:grid;grid-template-columns:minmax(0,1fr) 384px;grid-template-rows:auto minmax(0,1fr);column-gap:32px}
+  .top{grid-column:1/3}
+  .main{display:flex;flex-direction:column;min-height:0;overflow-y:auto;padding:0 4px 0 0}
+  .side{display:flex;flex-direction:column;min-height:0;overflow-y:auto}
+  .state{min-height:84px;padding:8px 20px}
+  .state .word{font-size:46px}.state .word i{width:30px;height:30px;border-width:5px}
+  .state .right{display:flex;justify-content:flex-end;align-items:baseline;gap:24px}
+  .state .take{font-size:26px}.state .el{font-size:44px}
+  .app.stale .state .word{font-size:26px}.app.stale .state .el{font-size:22px}
+  .tc{padding:12px 0 14px}
+  .tc svg{max-height:23vh}
+  .app.busy .tc svg{max-height:14vh}
+  .bar{height:26px}
+  .meters{padding-bottom:12px}
+  .dock{position:sticky;margin:auto 0 0;max-width:none;padding:12px 0 18px}
+  .dock button{min-height:76px}
+  .side .sec:first-child{border-top:0;padding-top:4px}
+  .sec.ev{flex:1 0 170px;display:flex;flex-direction:column;min-height:0;padding-bottom:0}
+  .sec.ev .body{overflow-y:auto;flex:1;min-height:0}
+}
+@media (min-width:1000px) and (min-height:501px) and (max-height:760px){.tc svg{max-height:17vh}}
+</style>
+</head>
+<body>
+
+<div class="app" id="app">
+  <header class="top">
+    <h1 id="name">Wildtrack</h1>
+    <div class="link" id="link"><i></i><span>Connecting</span></div>
+    <button id="theme"></button>
+  </header>
+
+  <main class="main">
+    <div class="stick">
+      <div class="state" id="state">
+        <div class="hold" id="holdTop"></div>
+        <div class="word"><i></i><span id="stWord">&ndash;</span></div>
+        <div class="right"><div class="take" id="stTake"></div><div class="el" id="stEl"></div></div>
+      </div>
+    </div>
+    <div class="alerts" id="lost"></div>
+    <div class="alerts" id="alerts" role="alert"></div>
+
+    <div class="tc" id="tc">
+      <svg id="digits" role="img" aria-label="Timecode"></svg>
+      <div class="tcinfo" id="tcinfo"></div>
+    </div>
+
+    <div class="meters" id="meters" aria-label="Levels in dBFS"></div>
+
+    <div class="dock">
+      <button id="mark"><span id="markTxt">MARK</span></button>
+      <button id="rec"><div class="fill" id="holdBtn"></div><span id="recTxt">REC</span></button>
+    </div>
+  </main>
+
+  <aside class="side">
+    <section class="sec"><h2>Recording to</h2><div class="body" id="dests"></div></section>
+    <section class="sec"><h2>Timecode sources</h2><div class="body" id="sources"></div></section>
+    <section class="sec"><h2>Devices</h2><div class="body" id="devices"></div></section>
+    <section class="sec ev"><h2>Events, newest first</h2><div class="body" tabindex="0" aria-label="Event log"><ul id="events"></ul></div></section>
+  </aside>
+  <div class="sr" id="say" role="status"></div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const pad = (n, w = 2) => String(Math.floor(n)).padStart(w, "0");
+const hms = s => `${pad(s / 3600)}:${pad(s / 60 % 60)}:${pad(s % 60)}`;
+const takeName = n => "T" + pad(n, 3);
+
+/* Frames since midnight -> label. Same rules as timecode.rs, plus drop-frame. */
+function tcFrom(frames, num, den, drop) {
+  const nom = Math.ceil(num / den);
+  let f = Math.floor(frames);
+  const day = drop ? 24 * (nom * 3600 - 108 * nom / 30) : 24 * 3600 * nom;
+  f = ((f % day) + day) % day;
+  if (drop) {
+    const d = nom / 15, per10 = nom * 600 - 9 * d, perMin = nom * 60 - d;
+    const tens = Math.floor(f / per10), rest = f % per10;
+    f += 9 * d * tens + (rest >= d ? d * Math.floor((rest - d) / perMin) : 0);
+  }
+  const s = Math.floor(f / nom);
+  return `${pad(s / 3600)}:${pad(s / 60 % 60)}:${pad(s % 60)}${drop ? ";" : ":"}${pad(f % nom)}`;
+}
+
+/* =====================================================================
+ * 1. TRANSPORT. One WebSocket; a new one after every gap, because only
+ *    its first message (hello) is trusted to be complete.
+ * ===================================================================== */
+let ws = null, wsAt = 0;
+function connect() {
+  if (ws && ws.readyState === 0 && performance.now() - wsAt < 4000) return;   // still trying
+  hangUp();
+  let mine, opened = false;
+  try { mine = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`); } catch { return; }
+  ws = mine; wsAt = performance.now();
+  mine.onopen = () => { opened = true; };
+  mine.onmessage = e => { if (mine !== ws) return; let m; try { m = JSON.parse(e.data); } catch { return; } onMessage(m); };
+  mine.onclose = () => {
+    if (mine !== ws) return;
+    ws = null;
+    if (live) goLost();
+    if (!opened) askWhy();
+  };
+}
+function hangUp() { if (ws) { const old = ws; ws = null; try { old.close(); } catch {} } }
+function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); }
+/* Refused before it opened: the recorder may have restarted and want the PIN again. */
+let asking = false;
+function askWhy() {
+  if (asking) return; asking = true;
+  fetch("/session", { cache: "no-store" }).then(r => { if (r.status === 401) location.reload(); }).catch(() => {}).finally(() => { asking = false; });
+}
+
+/* =====================================================================
+ * 2. CLIENT
+ * ===================================================================== */
+const LOST_AFTER = 1500, HOLD_MS = 900, ACK_MS = 2500, FLOOR = -60;
+let S = null, X = null, stateAt = 0, events = [], boot = null;
+let lastMsg = 0, live = false, lostSince = 0, before = null, nextId = 1, waiting = null, note = null, lastMark = null;
+let silentSince = 0;                                         // the recorder stopped reporting (S.stalled)
+let clock = [], offset = 0, rtt = null;                      // recorder clock minus performance.now()
+let target = [], shown = [];
+const dismissed = new Set();
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const cache = {};
+function html(id, h) { if (cache[id] !== h) { cache[id] = h; $(id).innerHTML = h; } }
+function text(id, t) { if (cache[id] !== t) { cache[id] = t; $(id).textContent = t; } }
+
+function onMessage(m) {
+  lastMsg = performance.now();
+  if (m.type === "hello") {
+    if (m.proto !== 1) { location.reload(); return; }       // the recorder was updated under an open page
+    if (boot && boot !== m.boot) note = { t: "The recorder restarted", d: "Check the last take before you go on." };
+    boot = m.boot; events = m.events; applyState(m.state); drawEvents(); goLive();
+  } else if (!live) return;                                  // after a gap only a full hello counts
+  else if (m.type === "state") applyState(m);
+  else if (m.type === "meters") target = m.ch;
+  else if (m.type === "event") {
+    if (events.length && m.id <= events[events.length - 1].id) return;
+    events.push(m); if (events.length > 200) events.shift(); drawEvents();
+  }
+  else if (m.type === "pong") {
+    if (!(m.id in pings)) return;
+    const n = performance.now(), r = n - pings[m.id]; delete pings[m.id];
+    if (r > 1000) return;                                    // too slow to say anything about the clock
+    clock.push({ r, o: m.t - (n - r / 2) }); if (clock.length > 12) clock.shift();
+    offset = clock.reduce((a, b) => b.r < a.r ? b : a).o; rtt = r;
+  } else if (m.type === "ack" && waiting && m.id === waiting.id) {
+    if (!m.ok) { note = { t: "Not done", d: m.error }; waiting = null; }
+    else if (waiting.cmd === "mark") { lastMark = m.at; waiting = null; $("say").textContent = `Marked at ${m.at}`; }
+    draw();
+  }
+}
+const pings = {};
+function ping() { if (!live) return; const id = nextId++; pings[id] = performance.now(); send({ cmd: "ping", id }); }
+
+function applyState(m) {
+  const was = S && S.recording ? S.recording.take : null;
+  S = m.snap; X = m.extra; stateAt = m.t;
+  if (!S.stalled) silentSince = 0; else if (!silentSince) { silentSince = performance.now(); cancelHold(); }
+  if (!clock.length) offset = m.t - performance.now();       // good enough until the first pong
+  const is = S.recording ? S.recording.take : null;
+  if (was !== is) {
+    if (waiting && waiting.cmd !== "mark") waiting = null;
+    $("say").textContent = is ? `Recording ${takeName(is)}` : `Stopped ${takeName(was)}`;
+    if (is) note = null;
+    cancelHold();
+  }
+  draw();
+}
+function goLive() {
+  if (!live && lostSince) {
+    const gap = Math.round((performance.now() - lostSince) / 1000), now = S.recording && S.recording.take;
+    note = before === now
+      ? { t: `Connected again after ${gap} s`, d: now ? `${takeName(now)} kept recording.` : "Still in standby." }
+      : { t: `Connected again after ${gap} s`, d: `${before ? takeName(before) + " has ended. " : ""}${now ? takeName(now) + " is recording now." : "The recorder is in standby."}` };
+  }
+  live = true; lostSince = 0; clock = []; ping(); setTimeout(ping, 200); setTimeout(ping, 500); draw();
+}
+function goLost() {
+  live = false; lostSince = lastMsg; before = S && S.recording ? S.recording.take : null;
+  waiting = null; note = null; cancelHold(); hangUp(); retryAt = 0; draw();
+}
+function command(cmd, more) {
+  if (stale() || waiting) return;                            // never queued: a late STOP is worse than none
+  const id = nextId++; waiting = { id, cmd, at: performance.now() }; note = null;
+  send({ cmd, id, ...more }); draw();
+}
+
+/* ---------- drawing: slow state ---------- */
+const LOCK = { Locked: "LOCK", Freewheel: "FREE", NoSignal: "NO SIGNAL" };
+const lockTag = l => `<span class="lk ${l}">${LOCK[l]}</span>`;
+function master() {
+  const a = [S.ltc, S.ble];
+  return a.find(x => x.lock === "Locked" && x.timecode) || a.find(x => x.lock === "Freewheel" && x.timecode) || null;
+}
+const left = s => s == null ? "" : `${Math.floor(s / 3600)} h ${pad(s / 60 % 60)} m ${pad(s % 60)} s`;
+const dur = ms => ms >= 3.6e6 ? hms(ms / 1000) : `${Math.floor(ms / 60000)}:${pad(ms / 1000 % 60)}`;
+
+function alertList() {
+  const L = [], rec = S.recording, e = X.take_end;
+  const add = (key, t, d, can) => { if (!dismissed.has(key)) L.push({ key, t, d, can }); };
+  if (note) L.push({ key: "note", t: note.t, d: note.d, can: true });
+  if (e && e.why !== "user") add("end" + e.take, `${takeName(e.take)} stopped by itself at ${e.at}`, `${e.why === "input" ? "The audio input was lost." : "Every destination failed."} The take is ${hms(e.elapsed_ms / 1000)} long.`, true);
+  if (!rec && S.rec_waiting) add("wait", "Waiting for the audio input", "Recording resumes by itself, in a new take, when the input is back.");
+  else if (!S.audio_in.open) add("in", "No audio input", "Recording is not possible until an input is open.");
+  if (rec && rec.holes) add("holes" + rec.take, `Audio was lost in ${takeName(rec.take)}`, "Samples were dropped or the input had a gap. The take goes on. See the events.", true);
+  const bad = S.destinations.filter(d => d.state === "Failed"), ok = S.destinations.filter(d => d.state === "Recording" || d.state === "Stalled");
+  if (rec && bad.length) add("dest", `${bad.map(d => d.path).join(", ")} failed`, `${takeName(rec.take)} goes on, now on ${ok.map(d => d.path).join(", ")} only.`);
+  const slow = S.destinations.filter(d => d.state === "Stalled");
+  if (rec && slow.length) add("slow", `${slow.map(d => d.path).join(", ")} is not taking data`, "The audio waits in a queue. If this lasts, the take goes on without it.");
+  if (!rec) {
+    if (e && e.failed.length) add("inc" + e.take, `${takeName(e.take)} is incomplete on ${e.failed.join(", ")}`, e.failed.length < S.destinations.length ? "The full take is on the other destination." : "There is no complete copy.", true);
+    const un = S.destinations.filter(d => d.state === "Unavailable");
+    if (un.length) add("un", `${un.map(d => d.path).join(", ")} is not writable`, un.length < S.destinations.length ? "New takes go to the other destination only." : "Recording is not possible.");
+  }
+  if (S.storage_left_secs != null && S.storage_left_secs < 1800) add("low", "Storage almost full", `${left(S.storage_left_secs)} left.`);
+  const m = master();
+  if (!m) add("tc", "No timecode", "A new take gets the recorder's own clock time.");
+  else if (m.lock === "Freewheel") add("tc", "Timecode is freewheeling", "No source connected. It drifts until LTC or BLE is back.");
+  else if (S.ltc.lock !== "Locked") add("tc", "LTC lost", `Timecode now comes from ${m.device} (${m.name}).`);
+  S.dji.tx.forEach((t, i) => { if (t.battery_pct != null && t.battery_pct < 20) add("bat" + i, `${t.name}: battery ${t.battery_pct}%`, "Change it before the next take."); });
+  return L;
+}
+
+function draw() {
+  const a = $("app"), rec = S && S.recording, stale = !live || !!(S && S.stalled), wait = S && !rec && S.rec_waiting;
+  a.classList.toggle("stale", stale); a.classList.toggle("empty", !S); a.classList.toggle("rec", !!(!stale && rec));
+  $("state").classList.toggle("on", !!(!stale && rec));
+  $("link").classList.toggle("bad", stale);
+  if (!S) { html("lost", ""); setButtons(); return; }
+  text("name", S.demo ? "Wildtrack (demo)" : "Wildtrack");
+  text("stTake", stale ? "Last known state" : rec ? takeName(rec.take) : wait ? "Resumes as" : "Next take");
+  text("stWord", stale ? (rec ? `was REC ${takeName(rec.take)}` : wait ? "was WAITING" : "was STANDBY") : rec ? "REC" : wait ? "WAITING" : "STANDBY");
+  if (!rec && !stale) text("stEl", takeName(S.next_take));
+  html("alerts", stale ? "" : alertList().map(x => `<div class="al"><div><b>${esc(x.t)}</b>${esc(x.d)}</div>${x.can ? `<button data-key="${esc(x.key)}">Got it</button>` : ""}</div>`).join(""));
+  if (!stale) html("lost", "");
+  a.classList.toggle("busy", !stale && $("alerts").childElementCount > 1);
+
+  const m = master();
+  $("tc").classList.toggle("free", !!(!stale && m && m.lock === "Freewheel"));
+  const rate = r => r.num % r.den ? (r.num / r.den).toFixed(3).replace(/0+$/, "") : r.num / r.den;
+  html("tcinfo", stale ? `<span class="src">No live timecode</span>` : !m ? `<span class="src">No source</span>${lockTag("NoSignal")}`
+    : `${lockTag(m.lock)}<span class="src">${esc(m.name)} \u00b7 ${esc(m.device)}</span><span class="fps">${rate(m.rate)} fps${m.rate_assumed ? " (assumed)" : ""}</span>`);
+
+  if ($("meters").childElementCount !== S.channels.length + 1) buildMeters();
+  S.channels.forEach((c, i) => {
+    text("nm" + i, c.name);
+    $("ch" + i).classList.toggle("nosig", noInput(c));
+  });
+
+  html("dests", S.destinations.map(d => {
+    const b = { Ready: `<span class="badge">Ready</span>`, Recording: `<span class="badge rec">REC</span>`, Stalled: `<span class="badge bad">STALLED</span>`, Failed: `<span class="badge bad">FAILED</span>`, Unavailable: `<span class="badge bad">Not writable</span>` }[d.state];
+    const about = [d.free_secs == null || d.state === "Failed" ? "" : left(d.free_secs) + " left", esc(d.note)].filter(Boolean).join(", ");
+    return `<div class="row"><span class="a"><b>${esc(d.path)}</b></span><span class="b">${stale ? `<span class="badge">${esc(d.state)}</span>` : b}</span><small class="a">${about}</small><small class="b">${esc(S.rec_format)}</small></div>`;
+  }).join("") || "No recording destination set");
+
+  html("devices", (() => {
+    const d = S.dji, yes = (ok, y, n) => ok || stale ? `<span class="badge">${ok ? y : n}</span>` : `<span class="badge bad">${n}</span>`;
+    const input = (label, x) => `<div class="row"><span class="a">${label}${x.open ? ` <small>${esc(x.device)}, ${x.sample_rate / 1000} kHz</small>` : ""}</span><span class="b">${yes(x.open, "Open", "Not open")}</span></div>`;
+    let h = input("Audio input", S.audio_in);
+    h += `<div class="row"><span class="a">DJI receiver${d.connected ? ` <small>gain ${d.gain_db == null ? "unknown" : (d.gain_db > 0 ? "+" : "") + d.gain_db + " dB"}</small>` : ""}</span><span class="b">${d.connected ? yes(d.stereo, "Stereo", "Mono mix") : yes(false, "", "Unplugged")}</span></div>`;
+    if (d.connected) d.tx.forEach((t, i) => h += `<div class="row"><span class="a">TX${i + 1} ${esc(t.name)}</span><span class="b">${t.battery_pct == null ? "" : `<span class="bat"><i style="width:${+t.battery_pct}%"></i></span>${+t.battery_pct}% `}${t.link ? "" : yes(false, "", "No radio link")}</span></div>`);
+    if (S.channels.some(c => c.ltc)) h += input("LTC input", S.mic_in);
+    h += `<div class="row"><span class="a">UltraSync BLUE${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
+    return h;
+  })());
+  setButtons();
+}
+function drawSources() {
+  const off = S.ltc_ble_offset_ms;
+  html("sources", ["ltc", "ble"].map(k => {
+    const s = S[k], f = X.free_ms[k];
+    return `<div class="srcrow"><span class="n">${esc(s.name)}</span><span class="t">${stale() ? "--:--:--:--" : tcNow(k).slice(0, 8)}</span>${lockTag(s.lock)}<small>${esc(s.device)}${!stale() && s.lock === "Freewheel" && f != null ? `, no signal for ${dur(f + since())}` : ""}</small></div>`;
+  }).join("") + `<div class="srcrow"><small style="grid-column:1/4">LTC minus BLE: ${stale() || off == null ? "not available" : `${off > 0 ? "+" : ""}${off.toFixed(1)} ms (${(off / (1000 * S.ltc.rate.den / S.ltc.rate.num)).toFixed(2)} frames)`}</small></div>`);
+}
+const stale = () => !live || !!(S && S.stalled);
+const noInput = c => c.ltc ? !S.mic_in.open : !S.audio_in.open;
+function drawEvents() {
+  html("events", events.slice().reverse().map(e => `<li class="${e.level}"><time>${esc(e.at)}</time><span>${{ Info: "", Warn: "<b>WARN</b>", Error: "<b>ERROR</b>" }[e.level]}${esc(e.text.trim())}</span></li>`).join(""));
+}
+function buildMeters() {
+  const pos = db => 100 * (db - FLOOR) / -FLOOR;
+  $("meters").innerHTML = S.channels.map((c, i) => `<div class="ch${c.ltc ? " minor" : ""}" id="ch${i}"><div class="cap"><span class="nm" id="nm${i}"></span><span class="clip">CLIP</span><span class="pk" id="pk${i}"></span></div>
+    <div class="bar" role="meter" aria-valuemin="-60" aria-valuemax="0" aria-labelledby="nm${i}" id="bar${i}"><div class="p"></div><div class="r"></div><div class="hot"></div><div class="h"></div></div></div>`).join("")
+    + `<div class="scale" aria-hidden="true">${[-48, -36, -24, -12, -6, 0].map(d => `<span style="left:${pos(d)}%">${d}</span>`).join("")}</div>`;
+  S.channels.forEach((_, i) => { delete cache["nm" + i]; delete cache["pk" + i]; });
+}
+
+/* ---------- drawing: every animation frame ---------- */
+/* Own digits: tall, narrow strokes, so eleven characters fill a phone's width. */
+const GLYPH = {
+  0: "M4.3 1.3H5.7a3 3 0 0 1 3 3V17.7a3 3 0 0 1-3 3H4.3a3 3 0 0 1-3-3V4.3a3 3 0 0 1 3-3Z",
+  1: "M1.9 4.9 5.6 1.6V22", 2: "M1.3 6V4.3a3 3 0 0 1 3-3H5.7a3 3 0 0 1 3 3V7.4Q8.7 9 7.8 10.6L1.7 20.7H9.2",
+  3: "M1.3 5.4V4.3a3 3 0 0 1 3-3H5.7a3 3 0 0 1 3 3V7.5a3 3 0 0 1-3 3H3.6M5.7 10.5a3 3 0 0 1 3 3V17.7a3 3 0 0 1-3 3H4.3a3 3 0 0 1-3-3V16.6",
+  4: "M5.4 0 1.4 14.6H9.8M7.2 9V22", 5: "M8.6 1.3H1.8V9.4H5.7a3 3 0 0 1 3 3V17.7a3 3 0 0 1-3 3H4.3a3 3 0 0 1-3-3V16.6",
+  6: "M8.7 5.2V4.3a3 3 0 0 0-3-3H4.3a3 3 0 0 0-3 3V17.7a3 3 0 0 0 3 3H5.7a3 3 0 0 0 3-3V12.6a3 3 0 0 0-3-3H1.3",
+  7: "M.6 1.3H8.4L3.9 22", 8: "M4.3 10.5a2.8 2.8 0 0 1-2.8-2.8V4.3a3 3 0 0 1 3-3h1a3 3 0 0 1 3 3V7.700a2.8 2.8 0 0 1-2.8 2.8ZM4.300 10.5H5.7a3 3 0 0 1 3 3V17.7a3 3 0 0 1-3 3H4.3a3 3 0 0 1-3-3V13.5a3 3 0 0 1 3-3Z",
+  9: "M1.3 16.8V17.7a3 3 0 0 0 3 3H5.7a3 3 0 0 0 3-3V4.3a3 3 0 0 0-3-3H4.3a3 3 0 0 0-3 3V9.400a3 3 0 0 0 3 3H8.700", "-": "M2 11H8",
+};
+const cells = [];
+(() => {
+  let x = 0, h = "";
+  for (let i = 0; i < 11; i++) {
+    if (i % 3 === 2) { h += `<rect x="${x + 0.6}" y="6" width="2.6" height="2.6"/><rect x="${x + 0.6}" y="13.4" width="2.6" height="2.6"/>`; x += 5.4; }
+    else { h += `<path transform="translate(${x} 0)"/>`; x += 11.6; }
+  }
+  $("digits").setAttribute("viewBox", `0 0 ${(x - 1.6).toFixed(1)} 22`); $("digits").innerHTML = h;
+  cells.push(...$("digits").querySelectorAll("path"));
+})();
+let onDigits = "";
+function drawDigits(t) {
+  if (t === onDigits) return;
+  const a = t.replace(/[:;]/g, ""), b = onDigits.replace(/[:;]/g, "");
+  for (let i = 0; i < 8; i++) if (a[i] !== b[i]) cells[i].setAttribute("d", GLYPH[a[i]]);
+  onDigits = t;
+}
+const since = () => performance.now() + offset - stateAt;    // ms since the state message was made
+function tcNow(k) {
+  const a = X.tc[k], r = S[k].rate;
+  if (!S[k].timecode || !a) return "--:--:--:--";
+  return tcFrom(a.frames + (performance.now() + offset - a.at) / 1000 * r.num / r.den, r.num, r.den, a.drop);
+}
+let slowAt = 0, retryAt = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  const n = performance.now();
+  if (live && n - lastMsg > LOST_AFTER) goLost();
+  if (!S) {                                                  // page opened, recorder never answered
+    drawDigits("--:--:--:--");
+    if (n > retryAt) { retryAt = n + 1000; connect(); }
+    if (n > LOST_AFTER) {
+      text("stWord", "NO DATA"); $("link").lastElementChild.textContent = "Not connected";
+      html("lost", `<div class="al big" role="alert"><div><b>No connection to the recorder</b>Nothing received yet, so this page does not know if it is recording. Trying again. Check wifi and stay in range.</div></div>`);
+    }
+    return;
+  }
+  if (waiting && n - waiting.at > ACK_MS) { waiting = null; note = { t: "No answer from the recorder", d: "Check the state above before you try again." }; draw(); }
+  if (!stale()) {
+    const m = master(); drawDigits(m ? tcNow(m.name.toLowerCase()) : "--:--:--:--");
+    if (S.recording) text("stEl", hms((S.recording.elapsed_ms + since()) / 1000));
+    target.forEach((c, i) => {
+      const bar = $("bar" + i); if (!bar) return;
+      const v = shown[i] || (shown[i] = [-90, -90]);
+      for (const k of [0, 1]) v[k] = c[k] > v[k] ? c[k] : v[k] + (c[k] - v[k]) * 0.25;   // fast up, soft down
+      const w = db => Math.min(1, Math.max(0, (db - FLOOR) / -FLOOR));
+      const [p, r, , h] = bar.children;
+      r.style.transform = `scaleX(${w(v[0])})`; p.style.transform = `scaleX(${w(v[1])})`;
+      h.style.left = `calc(${w(c[2]) * 100}% - ${w(c[2]) * 7}px)`; h.style.opacity = c[2] <= FLOOR ? 0 : 1; h.classList.toggle("over", c[2] >= -6);
+      $("ch" + i).classList.toggle("clipped", !!c[3]);
+    });
+  } else {
+    drawDigits("--:--:--:--");
+    if (!live && n > retryAt) { retryAt = n + 1000; connect(); }
+    const s = Math.floor((n - (live ? silentSince : lostSince)) / 1000), was = S.recording && S.recording.take;
+    text("stEl", `${dur(s * 1000)} ago`);
+    html("lost", live
+      ? `<div class="al big" role="alert"><div><b>The recorder does not respond</b>This page reaches it, but it has stopped reporting. ${was ? `${takeName(was)} was recording. Whether it still is cannot be seen from here.` : "It was not recording."} Look at the recorder itself.</div></div>`
+      : `<div class="al big" role="alert"><div><b>No connection to the recorder</b>${before ? `${takeName(before)} was recording and should still be. This page cannot see or stop it.` : "It was in standby. This page cannot see what it does now."} Trying again. Check wifi and stay in range.</div></div>`);
+  }
+  if (n - slowAt > 200) {
+    slowAt = n; drawSources();
+    $("link").lastElementChild.textContent = !live ? "Not connected" : S.stalled ? "Recorder silent" : `Live${rtt == null ? "" : `, ${Math.round(rtt)} ms`}`;
+    if (!stale()) target.forEach((c, i) => {
+      const off = S.channels[i] && noInput(S.channels[i]);
+      text("pk" + i, off ? "no signal" : c[2] <= FLOOR ? "peak below -60" : `peak ${c[2].toFixed(1)}`);
+      const b = $("bar" + i); if (b) b.setAttribute("aria-valuenow", Math.max(-60, Math.round(c[2])));
+    }); else S.channels.forEach((_, i) => { text("pk" + i, "no data"); $("ch" + i).classList.remove("clipped"); });
+    if (!stale()) $("digits").setAttribute("aria-label", "Timecode " + onDigits.slice(0, 8));
+    else $("digits").setAttribute("aria-label", "No live timecode");
+  }
+}
+
+/* ---------- controls: tap starts, only a hold stops ---------- */
+let hold = null, hint = 0, armed = 0;
+function setButtons() {
+  const rec = S && S.recording, r = $("rec"), k = $("mark"), w = waiting && waiting.cmd;
+  const off = stale();
+  r.disabled = k.disabled = off;
+  r.classList.toggle("stop", !!(!off && rec));
+  const main = off ? [live ? "No answer" : "No link", rec ? "Cannot stop from here" : "Cannot record from here"]
+    : w === "start_record" ? ["<i></i>Starting", ""] : w === "stop_record" ? ["<i></i>Stopping", ""]
+    : !rec && S.rec_waiting ? ["<i></i>REC", "Waits for the audio input"]
+    : !rec ? ["<i></i>REC", `Tap to start ${takeName(S ? S.next_take : 0)}`]
+    : armed ? ["<i></i>STOP", "Press again to stop"]
+    : hold ? ["<i></i>STOP", "Keep holding"]
+    : hint ? ["<i></i>STOP", "Too short: hold 1 second"] : ["<i></i>STOP", "Hold 1 second"];
+  html("recTxt", `${main[0]}${main[1] ? `<small>${main[1]}</small>` : ""}`);
+  html("markTxt", `MARK${lastMark && !off ? `<small>${esc(lastMark)}</small>` : ""}`);
+}
+function progress(p) { $("holdTop").style.transform = $("holdBtn").style.transform = `scaleX(${p})`; }
+function beginHold() {
+  if (stale() || !S.recording || hold || waiting) return;
+  hold = { t: performance.now(), take: S.recording.take }; clearTimeout(hint); hint = 0; setButtons();
+  (function step() {
+    if (!hold) return;
+    const p = Math.min(1, (performance.now() - hold.t) / HOLD_MS); progress(p);
+    if (p < 1) return requestAnimationFrame(step);
+    const take = hold.take; cancelHold();
+    if (navigator.vibrate) navigator.vibrate(60);
+    command("stop_record", { take });
+  })();
+}
+function cancelHold(tooShort) {
+  if (!hold) return;
+  hold = null; progress(0);
+  if (tooShort) { clearTimeout(hint); hint = setTimeout(() => { hint = 0; setButtons(); }, 2500); }
+  setButtons();
+}
+const recording = () => !!(S && S.recording);
+let downIn = null, lastPointer = 0;                          // state the press began in
+$("rec").addEventListener("pointerdown", e => {
+  if (e.button || !e.isPrimary) return;
+  lastPointer = performance.now(); downIn = recording() ? "stop" : "start";
+  $("rec").setPointerCapture(e.pointerId); if (downIn === "stop") beginHold();
+});
+$("rec").addEventListener("pointermove", e => {
+  if (!downIn) return;
+  const b = $("rec").getBoundingClientRect(), m = 24;
+  if (e.clientX < b.left - m || e.clientX > b.right + m || e.clientY < b.top - m || e.clientY > b.bottom + m) { downIn = null; cancelHold(true); }
+});
+$("rec").addEventListener("pointerup", () => {
+  lastPointer = performance.now();
+  if (downIn === "start" && !recording()) command("start_record");
+  downIn = null; cancelHold(true);
+});
+$("rec").addEventListener("pointercancel", () => { downIn = null; cancelHold(true); });
+$("rec").addEventListener("contextmenu", e => e.preventDefault());
+$("rec").addEventListener("click", () => {                   // no pointer or key: assistive technology
+  if (performance.now() - lastPointer < 700) return;
+  if (!recording()) return command("start_record");
+  if (armed) { clearTimeout(armed); armed = 0; command("stop_record", { take: S.recording.take }); }
+  else { armed = setTimeout(() => { armed = 0; setButtons(); }, 4000); $("say").textContent = "Press again to stop"; setButtons(); }
+});
+$("mark").addEventListener("click", () => command("mark"));
+const recKey = e => (e.key === "r" || e.key === "R") ? !e.ctrlKey && !e.metaKey && !e.altKey : (e.key === " " || e.key === "Enter") && document.activeElement === $("rec");
+addEventListener("keydown", e => {
+  if (recKey(e)) { e.preventDefault(); if (e.repeat) return; if (recording()) beginHold(); else command("start_record"); }
+  else if ((e.key === "m" || e.key === "M") && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) command("mark");
+});
+addEventListener("keyup", e => { if (recKey(e)) { e.preventDefault(); cancelHold(true); } });
+addEventListener("blur", () => cancelHold());
+$("alerts").addEventListener("click", e => {
+  const k = e.target.dataset.key; if (!k) return;
+  if (k === "note") note = null; else dismissed.add(k);
+  draw();
+});
+
+/* A phone stops a page it does not show, and the page's clock with it:
+   learn the recorder's clock again, and reconnect at once if the link went. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  clock = [];
+  if (live) { ping(); setTimeout(ping, 200); setTimeout(ping, 500); } else retryAt = 0;
+});
+
+/* ---------- theme: follows the device until changed ---------- */
+const root = document.documentElement;
+function setTheme(t) { root.dataset.theme = t; $("theme").textContent = t === "sun" ? "Night" : "Sun"; $("theme").setAttribute("aria-label", `Switch to ${t === "sun" ? "night" : "sun"} colours`); }
+let saved = null; try { saved = localStorage.getItem("wt-theme"); } catch {}
+setTheme(saved || (matchMedia("(prefers-color-scheme: light)").matches ? "sun" : "night"));
+$("theme").addEventListener("click", () => { const t = root.dataset.theme === "sun" ? "night" : "sun"; setTheme(t); try { localStorage.setItem("wt-theme", t); } catch {} });
+
+draw(); connect(); setInterval(ping, 5000); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

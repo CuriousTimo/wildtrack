@@ -15,9 +15,11 @@ mod state;
 mod storage;
 mod timecode;
 mod tui;
+mod web;
 
 use std::error::Error;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -81,6 +83,16 @@ struct Cli {
     /// [default: ~/.local/state/wildtrack/events.log].
     #[arg(long)]
     log: Option<PathBuf>,
+
+    /// Serve the web GUI on this address and port; just `--web` means every
+    /// network interface, port 8080. Use it on the recorder's own wifi only:
+    /// it is plain HTTP.
+    #[arg(long, value_name = "ADDR:PORT", num_args = 0..=1, default_missing_value = web::DEFAULT_ADDR)]
+    web: Option<SocketAddr>,
+
+    /// PIN the web GUI asks for, 4 to 12 digits; a new random one at every start if omitted.
+    #[arg(long, value_name = "PIN", requires = "web", value_parser = web::parse_pin)]
+    web_pin: Option<String>,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -178,10 +190,6 @@ fn main() -> ExitCode {
         Some(Cmd::Ltc { file, channel, frames }) => ltc_file::analyze(&file, channel)
             .map(|report| ltc_file::print(&report, &file, frames))
             .map_err(|e| format!("{}: {e}", file.display()).into()),
-        None if cli.demo => tui::Signals::install()
-            .and_then(|signals| tui::run(&mut demo::Demo::new(), &signals))
-            .map(|_| true)
-            .map_err(Into::into),
         None => record(cli),
     };
     match result {
@@ -195,9 +203,60 @@ fn main() -> ExitCode {
     }
 }
 
-/// The recorder with its screen.
+/// The recorder (or the demo) with its screen, and the web GUI when asked for.
 fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
     let signals = tui::Signals::install()?;
+    let demo = cli.demo;
+    let mut cli = cli;
+    let web_pin = match (cli.web, cli.web_pin.take()) {
+        (Some(addr), Some(pin)) => Some((addr, pin)),
+        (Some(addr), None) => Some((addr, web::random_pin()?)),
+        (None, _) => None,
+    };
+    // Either way the recorder runs on its own thread; the screens only watch it.
+    let mut engine = match demo {
+        true => engine::Engine::spawn(demo::Demo::new, demo::Demo::new().snapshot().clone(), None)?,
+        false => live_engine(cli)?,
+    };
+    // The web GUI is a help, not a condition: without it the recorder still runs.
+    let mut footer = None;
+    let _web = web_pin.and_then(|(addr, pin)| match web::Web::start(addr, pin.clone(), engine.remote()) {
+        Ok(web) => {
+            let at = web.addr();
+            let place = match at.ip().is_unspecified() {
+                true => format!("port {}, every network interface", at.port()),
+                false => format!("http://{at}"),
+            };
+            engine.remote().note(Level::Info, format!("Web GUI on {place}"));
+            // The PIN is shown, never logged.
+            footer = Some(format!("web :{} PIN {pin}", at.port()));
+            Some(web)
+        }
+        Err(e) => {
+            engine.remote().note(Level::Warn, format!("No web GUI ({addr}: {e})"));
+            footer = Some("web off".to_string());
+            None
+        }
+    });
+    match tui::run(&mut engine, &signals, footer.as_deref()) {
+        Ok(tui::Exit::Quit) => Ok(true),
+        // The screen is gone (SSH closed, terminal error); a take is not.
+        Ok(tui::Exit::TerminalLost) if demo => Ok(true),
+        Ok(tui::Exit::TerminalLost) => {
+            finish_without_screen(&mut engine, &signals);
+            Ok(true)
+        }
+        Err(e) => {
+            if !demo {
+                finish_without_screen(&mut engine, &signals);
+            }
+            Err(e.into())
+        }
+    }
+    // Dropping the engine here ends a running take and finishes its files.
+}
+
+fn live_engine(cli: Cli) -> std::io::Result<engine::Engine> {
     // The event log is a help, not a condition: without it the recorder still runs.
     let mut notes = Vec::new();
     let log = match cli.log.or_else(eventlog::default_path) {
@@ -224,27 +283,13 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
             .then_some(ble_tc::BleConfig { target: cli.ble_device, layout: cli.ble_layout }),
         notes,
     };
-    // The recorder runs on its own thread; the screen only watches it.
-    let mut engine = engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)?;
-    match tui::run(&mut engine, &signals) {
-        Ok(tui::Exit::Quit) => Ok(true),
-        // The screen is gone (SSH closed, terminal error); a take is not.
-        Ok(tui::Exit::TerminalLost) => {
-            finish_without_screen(&mut engine, &signals);
-            Ok(true)
-        }
-        Err(e) => {
-            finish_without_screen(&mut engine, &signals);
-            Err(e.into())
-        }
-    }
-    // Dropping the engine here ends a running take and finishes its files.
+    engine::Engine::spawn(move || live::Live::new(config), live::starting_snapshot(), log)
 }
 
 /// Keeps a running take going after the screen was lost, until the take
 /// ends by itself or the program is told to stop (`pkill wildtrack`).
 fn finish_without_screen(engine: &mut engine::Engine, signals: &tui::Signals) {
-    engine.command(Command::TerminalLost);
+    let _ = engine.command(Command::TerminalLost);
     loop {
         let snap = engine.snapshot();
         let busy = snap.recording.is_some() || snap.rec_waiting;

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wildtrack</title>
+<style>
+:root{--bg:#000;--ink:#f3f1ea;--mid:#aaa79d;--warn:#ffd21f;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--bg:#fff;--ink:#000;--mid:#44423d;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+main{max-width:360px;margin:0 auto;padding:calc(48px + env(safe-area-inset-top)) 20px 20px}
+h1{font-size:16px;margin:0 0 28px}
+label{display:block;font-size:22px;font-weight:800;margin-bottom:6px}
+p{margin:0 0 14px;color:var(--mid)}
+.msg{color:#000;background:var(--warn);font-weight:700;padding:8px 10px;border-radius:4px}
+.msg:empty{display:none}
+input,button{font:inherit;color:inherit;width:100%;min-height:60px;border:3px solid var(--ink);border-radius:8px;background:none}
+input{font-size:30px;font-weight:800;letter-spacing:.2em;text-align:center;margin-bottom:14px;font-variant-numeric:tabular-nums}
+button{font-size:22px;font-weight:800;background:var(--ink);color:var(--bg);cursor:pointer}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Wildtrack</h1>
+  <form method="post" action="/login">
+    <label for="pin">PIN</label>
+    <p>It is on the recorder's screen, at the bottom right.</p>
+    <p class="msg" role="alert">{{message}}</p>
+    <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" required autofocus>
+    <button>Open</button>
+  </form>
+</main>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # Web GUI: design
 
-Status: proposal. Nothing here is built except the mockup, [mockup.html](mockup.html): open it from disk, no server needed. Statements marked **(unverified)** were not checked.
+Status: the first version is built (`--web`, see section 10 for what is and is not there). The mockup, [mockup.html](mockup.html), still opens from disk without a server; the real page (`src/web/page.html`) started as a copy of it. Statements marked **(unverified)** were not checked.
 
 The web GUI shows the same state as the terminal UI, in a browser on a phone, tablet or laptop on the same network. It is a second front end, not a replacement.
 
@@ -134,7 +134,7 @@ The screen used to drive the recording: `tui::run` called `source.snapshot()`, `
 1. **An engine thread owns `Live`** and ticks every 20 ms, whether or not anyone is watching. This is also what `--headless` needs. (`--demo` still runs in the UI loop; it records nothing.)
 2. **It publishes copies.** After each tick it swaps in a new `Arc<Snapshot>` under a mutex that is held for the swap only. Readers take the latest and skip the rest. The whole snapshot is copied, events included; splitting the event log off is an optimisation for later.
 3. **The TUI kept its code.** `Engine` implements `Source`: `snapshot()` returns the latest copy and never waits, `command()` queues for the engine. State older than 1 s is marked `stalled`, and the TUI says so.
-4. **Still to do: the web server runs on its own thread** with a single-threaded tokio runtime, as the BLE client already does, and reads the same published state.
+4. **The web server runs on its own thread** (`src/web.rs`) with a single-threaded tokio runtime, as the BLE client already does, and reads the same published state through a second handle on the engine (`engine::Remote`). `--demo` runs on the engine too, so the web GUI can be tried without hardware.
 
 ```
 audio callback -> ring -> engine thread -> writer threads -> disks
@@ -223,3 +223,45 @@ On shared wifi anyone can find the recorder's address. The risks, worst first: s
 6. **Order:** the engine-thread change comes first, before any web code.
 
 Left out on purpose: listening in the browser, file download, changing settings and gain.
+
+## 10. What is built (2026-12-23)
+
+`wildtrack --web [ADDR:PORT] [--web-pin DIGITS]`, also together with `--demo`. Code: `src/web.rs` (server), `src/web/wire.rs` (messages), `src/web/page.html` and `src/web/login.html` (built in with `include_str!`).
+
+**As designed**
+
+- Messages `hello`, `state`, `meters`, `event`, `ack` and `pong` as in section 5. State goes out at once when something changed in steps (take, lock, device, destination) or the timecode jumped by more than half a frame, and every second otherwise. Levels go out 20 times a second.
+- Commands `start_record`, `stop_record` with the take number, `mark` and `ping`. Each gets an answer from the recorder itself; a refusal comes with a sentence for the user. One command at a time per page.
+- A command that waited more than 2 s is refused by the engine instead of carried out late. This holds for the terminal's keys too.
+- At most 8 pages; a page that cannot take a message for 5 s is dropped; messages from a page are limited to 4 kB.
+- PIN page, then a random token in an `HttpOnly`, `SameSite=Strict` cookie. After a wrong PIN nobody can try for 1 s, then 2, 4, … up to 60 s. The PIN is shown in the terminal UI and never written to the event log.
+- `Origin` must match `Host` on the WebSocket and on the PIN form. Every answer carries `Cache-Control: no-store` and a Content-Security-Policy that allows nothing from elsewhere.
+- Web commands are in the events with the address they came from ("STOP T004 came from web 192.168.4.23").
+- The web thread runs at lower priority on Linux. If the port cannot be opened, the recorder starts anyway and says so in the events.
+
+**Added to the mockup's page**
+
+| State | What the page shows |
+|---|---|
+| Input lost, waiting to resume (`rec_waiting`) | `WAITING` in the state block and an alert; REC says it waits |
+| Audio lost during the take (`recording.holes`) | Alert "Audio was lost in T004" |
+| Recorder stopped reporting (`stalled`) | Like a lost link, but worded "The recorder does not respond" |
+| No audio input open (`audio_in.open`) | Alert, hatched meters; replaces the mockup's "DJI receiver unplugged" |
+| Destination not taking data (`Stalled`) | Badge and alert |
+| Destination note (`FAT32`, `not mounted`, …) | Next to the free time |
+| Why the last take ended (`take_end.why`) | `user`, `input` or `destinations` |
+| Recorder restarted and wants the PIN again | The page reloads into the PIN page |
+| Page woken up on a phone | Learns the recorder's clock again; reconnects at once |
+
+**Found while testing in a browser**
+
+`Referrer-Policy: no-referrer` makes a browser send `Origin: null` with our own PIN form, which the origin check then refuses. The policy is `same-origin`.
+
+**Not built**
+
+- The recorder's own wifi (decision 1). Until then: a network you trust.
+- Cancelling the automatic resume from the page. `start_record` is refused while the recorder waits for its input; the terminal's `r` cancels.
+- A limit on connections that never finish their HTTP request. Acceptable behind the wifi password, not on an open network.
+- Sessions do not survive a restart of the recorder: the PIN is asked again.
+- A `wildtrack.local` name (mDNS), HTTPS, and keeping the phone's screen awake (needs HTTPS, section 8).
+- The 30-minute test with 8 browsers on the Orange Pi, and any test on a real phone.

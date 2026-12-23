@@ -9,8 +9,8 @@ use std::time::Instant;
 use chrono::Timelike;
 
 use crate::state::{
-    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, Fault, Level, MicInStatus, Recording, Snapshot,
-    Source, TcLock, TcSource, TxStatus,
+    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, EndWhy, Fault, Level, MicInStatus, Recording,
+    Reply, Snapshot, Source, TakeEnd, TcLock, TcSource, TxStatus,
 };
 use crate::timecode::{FrameRate, Timecode};
 
@@ -72,6 +72,8 @@ impl Demo {
                 rate,
                 rate_assumed: false,
                 free_secs: None,
+                position: None,
+                drop_frame: false,
             },
             ble: TcSource {
                 name: "BLE",
@@ -81,6 +83,8 @@ impl Demo {
                 rate,
                 rate_assumed: false,
                 free_secs: None,
+                position: None,
+                drop_frame: false,
             },
             ltc_ble_offset_ms: None,
             dji: DjiStatus {
@@ -101,6 +105,7 @@ impl Demo {
                 state: DestState::Ready,
                 note: String::new(),
             }],
+            last_end: None,
             events: VecDeque::new(),
             events_total: 0,
             demo: true,
@@ -157,9 +162,11 @@ impl Demo {
         let fps = self.snap.ltc.rate.nominal();
         let wall = chrono::Local::now().time();
         let secs = wall.num_seconds_from_midnight() as f64 + (wall.nanosecond().min(999_999_999) as f64 / 1e9);
-        let frames_at = |offset_ms: f64| ((secs + offset_ms / 1000.0) * fps as f64) as u64;
+        let exact = |offset_ms: f64| (secs + offset_ms / 1000.0) * fps as f64;
+        let frames_at = |offset_ms: f64| exact(offset_ms) as u64;
 
         self.snap.ltc.timecode = (!self.ltc_down).then(|| Timecode::from_frames(frames_at(0.0), fps));
+        self.snap.ltc.position = (!self.ltc_down).then(|| (now, exact(0.0)));
 
         // BLE sits a few ms behind LTC with jitter; while freewheeling it drifts.
         let ble_offset_ms = match self.ble_down_since {
@@ -167,6 +174,7 @@ impl Demo {
             Some(since) => -3.0 - now.duration_since(since).as_secs_f64() * 2.0,
         };
         self.snap.ble.timecode = Some(Timecode::from_frames(frames_at(ble_offset_ms), fps));
+        self.snap.ble.position = Some((now, exact(ble_offset_ms)));
         self.snap.ltc_ble_offset_ms = (!self.ltc_down).then_some(-ble_offset_ms as f32);
         self.snap.ble_link.rssi_dbm = self.ble_down_since.is_none().then(|| -58 - (self.rng.next_f32() * 6.0) as i16);
     }
@@ -245,6 +253,7 @@ impl Demo {
                     None => format!("REC T{take:03} without timecode"),
                 };
                 self.snap.push_event(Level::Info, msg);
+                self.snap.last_end = None;
                 self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
             }
             Some(rec) => {
@@ -252,12 +261,19 @@ impl Demo {
                 let msg =
                     format!("STOP T{:03} after {:02}:{:02}:{:02}", rec.take, secs / 3600, secs / 60 % 60, secs % 60);
                 self.snap.push_event(Level::Info, msg);
+                self.snap.last_end = Some(TakeEnd {
+                    take: rec.take,
+                    why: EndWhy::User,
+                    length: rec.started.elapsed(),
+                    at: chrono::Local::now().time(),
+                    incomplete: Vec::new(),
+                });
                 self.snap.next_take += 1;
             }
         }
     }
 
-    fn mark(&mut self) {
+    fn mark(&mut self) -> String {
         let tc = self.snap.master().and_then(|m| m.timecode);
         let at = tc.map_or("no timecode".to_string(), |t| t.to_string());
         let msg = match &self.snap.recording {
@@ -265,6 +281,7 @@ impl Demo {
             None => format!("MARK at {at} (not recording)"),
         };
         self.snap.push_event(Level::Info, msg);
+        at
     }
 
     fn toggle_fault(&mut self, fault: Fault) {
@@ -297,6 +314,8 @@ impl Demo {
                 let d = &mut self.snap.dji;
                 d.connected = !self.dji_down;
                 d.stereo = !self.dji_down;
+                // Without the receiver there is no audio input either.
+                self.snap.audio_in.open = !self.dji_down;
                 for tx in &mut d.tx {
                     tx.link = !self.dji_down;
                     if self.dji_down {
@@ -334,13 +353,25 @@ impl Source for Demo {
         &self.snap
     }
 
-    fn command(&mut self, cmd: Command) {
+    fn command(&mut self, cmd: Command) -> Reply {
+        let running = self.snap.recording.as_ref().map(|r| r.take);
         match cmd {
             Command::ToggleRecord => self.toggle_record(),
-            Command::Mark => self.mark(),
+            Command::StartRecord => match running {
+                Some(take) => return Err(format!("T{take:03} is already recording.")),
+                None => self.toggle_record(),
+            },
+            Command::StopRecord { take } if running == Some(take) => self.toggle_record(),
+            Command::StopRecord { take } => return Err(format!("T{take:03} is not recording any more.")),
+            Command::Mark => return Ok(Some(self.mark())),
             Command::SimulateFault(f) => self.toggle_fault(f),
             Command::TerminalLost => {}
         }
+        Ok(None)
+    }
+
+    fn note(&mut self, level: Level, text: String) {
+        self.snap.push_event(level, text);
     }
 }
 

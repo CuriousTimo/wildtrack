@@ -99,13 +99,14 @@ fn wait_for_input(wait: Duration) -> Input {
     }
 }
 
-pub fn run(source: &mut impl Source, signals: &Signals) -> io::Result<Exit> {
+/// `note` is shown at the right of the bottom line (the web GUI's port and PIN).
+pub fn run(source: &mut impl Source, signals: &Signals, note: Option<&str>) -> io::Result<Exit> {
     // Keys are read from standard input, which must be the terminal itself.
     if !io::stdin().is_terminal() {
         return Err(io::Error::other("the screen needs a terminal (standard input is not one)"));
     }
     let mut terminal = ratatui::try_init()?;
-    let result = event_loop(&mut terminal, source, signals);
+    let result = event_loop(&mut terminal, source, signals, note);
     let lost = match &result {
         Ok(exit) => *exit == Exit::TerminalLost,
         Err(_) => !io::stdin().is_terminal(),
@@ -132,7 +133,12 @@ fn discard_output() {
 #[cfg(not(unix))]
 fn discard_output() {}
 
-fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source, signals: &Signals) -> io::Result<Exit> {
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    source: &mut impl Source,
+    signals: &Signals,
+    note: Option<&str>,
+) -> io::Result<Exit> {
     let mut next_frame = Instant::now();
     loop {
         if signals.quit.load(Ordering::Relaxed) {
@@ -142,7 +148,7 @@ fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source, signals:
             return Ok(Exit::TerminalLost);
         }
         let snap = source.snapshot();
-        terminal.draw(|f| draw(f, snap))?;
+        terminal.draw(|f| draw(f, snap, note))?;
 
         next_frame = (next_frame + FRAME_TIME).max(Instant::now());
         loop {
@@ -173,12 +179,12 @@ fn event_loop(terminal: &mut DefaultTerminal, source: &mut impl Source, signals:
                 KeyCode::Char('u') => Command::SimulateFault(Fault::Dji),
                 _ => continue,
             };
-            source.command(cmd);
+            let _ = source.command(cmd); // the screen shows what came of it
         }
     }
 }
 
-fn draw(f: &mut Frame, s: &Snapshot) {
+fn draw(f: &mut Frame, s: &Snapshot, note: Option<&str>) {
     let area = f.area();
     if area.width < MIN_W || area.height < MIN_H {
         let msg = format!("Terminal too small: {}x{}, need {MIN_W}x{MIN_H}", area.width, area.height);
@@ -208,7 +214,7 @@ fn draw(f: &mut Frame, s: &Snapshot) {
     draw_meters(f, meters, s);
     draw_devices(f, devices, s);
     draw_events(f, events, s);
-    draw_footer(f, footer, s);
+    draw_footer(f, footer, s, note);
 }
 
 /// The recorder's state in a few words: the first thing to read.
@@ -488,11 +494,19 @@ fn draw_events(f: &mut Frame, area: Rect, s: &Snapshot) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_footer(f: &mut Frame, area: Rect, s: &Snapshot) {
+fn draw_footer(f: &mut Frame, area: Rect, s: &Snapshot, note: Option<&str>) {
     let key = |k: &'static str| Span::styled(k, Style::new().fg(Color::Black).bg(Color::Gray));
     let mut spans =
         vec![key(" q "), Span::raw(" quit  "), key(" r "), Span::raw(" rec/stop  "), key(" m "), Span::raw(" mark")];
-    if s.demo {
+    // The note goes first when the line is too short for both.
+    let note_w = note.map_or(0, |n| n.chars().count() as u16 + 1).min(area.width);
+    let [area, note_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(note_w)]).areas(area);
+    if let Some(note) = note {
+        f.render_widget(Paragraph::new(Span::styled(note, dim())).alignment(Alignment::Right), note_area);
+    }
+    if s.demo && note.is_some() && area.width < 78 {
+        spans.extend([Span::styled("   simulate: ", dim()), key(" l "), key(" b "), key(" u ")]);
+    } else if s.demo {
         spans.extend([
             Span::styled("   simulate: ", dim()),
             key(" l "),
@@ -681,11 +695,21 @@ mod tests {
     fn renders_demo_at_minimum_size() {
         let mut demo = Demo::new();
         let mut term = Terminal::new(TestBackend::new(MIN_W, MIN_H)).unwrap();
-        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        term.draw(|f| draw(f, demo.snapshot(), None)).unwrap();
         let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         for needle in ["WILDTRACK", "Sources", "Levels", "Devices", "Events", "CH1 DJI Mic 2"] {
             assert!(text.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn the_footer_note_stays_whole_on_a_narrow_screen() {
+        let mut demo = Demo::new();
+        let mut term = Terminal::new(TestBackend::new(MIN_W, MIN_H)).unwrap();
+        term.draw(|f| draw(f, demo.snapshot(), Some("web :8080 PIN 246810"))).unwrap();
+        let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.ends_with("web :8080 PIN 246810"), "{:?}", &text[text.len() - 90..]);
+        assert!(text.contains(" rec/stop ") && text.contains("simulate:"));
     }
 
     /// `cargo test print_demo_screen -- --ignored --nocapture` prints the
@@ -694,11 +718,11 @@ mod tests {
     #[ignore]
     fn print_demo_screen() {
         let mut demo = Demo::new();
-        demo.command(Command::ToggleRecord);
-        demo.command(Command::SimulateFault(Fault::Ble));
+        let _ = demo.command(Command::ToggleRecord);
+        let _ = demo.command(Command::SimulateFault(Fault::Ble));
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        term.draw(|f| draw(f, demo.snapshot(), None)).unwrap();
         let buf = term.backend().buffer();
         for y in 0..h {
             let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
@@ -730,7 +754,7 @@ mod tests {
         let (w, h) = (100, 30);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         for _ in 0..75 {
-            term.draw(|f| draw(f, live.snapshot())).unwrap();
+            term.draw(|f| draw(f, live.snapshot(), None)).unwrap();
             std::thread::sleep(FRAME_TIME);
         }
         let buf = term.backend().buffer();
@@ -744,7 +768,7 @@ mod tests {
     fn too_small_terminal_shows_message() {
         let mut demo = Demo::new();
         let mut term = Terminal::new(TestBackend::new(40, 10)).unwrap();
-        term.draw(|f| draw(f, demo.snapshot())).unwrap();
+        term.draw(|f| draw(f, demo.snapshot(), None)).unwrap();
         let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("too small"));
     }

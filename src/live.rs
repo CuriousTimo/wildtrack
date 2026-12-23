@@ -25,8 +25,8 @@ use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
 use crate::recorder::{self, Recorder, SampleFormat, TakeInfo};
 use crate::state::{
-    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, Level, MicInStatus, Recording, Snapshot, Source,
-    TcLock, TcSource, TxStatus,
+    BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, EndWhy, Level, MicInStatus, Recording, Reply,
+    Snapshot, Source, TakeEnd, TcLock, TcSource, TxStatus,
 };
 use crate::storage::{self, Dest};
 use crate::timecode::{FrameRate, Timecode};
@@ -264,9 +264,8 @@ impl Live {
         if audio.cap.is_none()
             && let Some(t) = take.take()
         {
-            snap.recording = None;
             snap.push_event(Level::Error, "Recording stopped: audio input lost. It resumes when the input is back");
-            stop_take(t, audio.losses, closing, dests, snap);
+            stop_take(t, EndWhy::InputLost, audio.losses, closing, dests, snap);
             *resume = true;
             *resume_blocked = false;
         }
@@ -358,9 +357,10 @@ impl Live {
                 rec.holes = audio.losses != t.losses_before || t.writers.iter().any(|w| w.rec.dropped > 0);
             }
             if t.writers.is_empty() {
-                *take = None;
-                snap.recording = None;
                 snap.push_event(Level::Error, "Recording stopped: every destination failed");
+                if let Some(t) = take.take() {
+                    stop_take(t, EndWhy::NoDestination, audio.losses, closing, dests, snap);
+                }
             } else if t.writers.len() < before {
                 let n = t.writers.len();
                 snap.push_event(
@@ -445,6 +445,8 @@ impl Live {
             snap.ltc.rate = rate;
             snap.ltc.rate_assumed = l.last_frame.is_some_and(|f| f.rate_assumed);
             snap.ltc.free_secs = l.lost_since.filter(|_| lock == TcLock::Freewheel).map(|t| (now - t).as_secs());
+            snap.ltc.position = l.frames_at(now).map(|(frames, ..)| (now, frames));
+            snap.ltc.drop_frame = l.rate().1;
         }
         if let Some(b) = ble.as_mut() {
             b.drain(snap);
@@ -453,6 +455,8 @@ impl Live {
                 snap.ble.rate = clock.rate();
                 let free = snap.ble.lock == TcLock::Freewheel;
                 snap.ble.free_secs = clock.since_jam(now).filter(|_| free).map(|d| d.as_secs());
+                snap.ble.position = clock.frames_at(now).map(|frames| (now, frames));
+                snap.ble.drop_frame = clock.drop_frame();
             }
         }
         // Only between two live sources; a freewheeling one says nothing about sync.
@@ -525,7 +529,7 @@ impl Live {
         if self.resume && self.take.is_none() && self.audio.drained_at.is_some() && now >= self.resume_retry {
             if self.dests.iter().any(|d| d.status(now).is_ok()) {
                 self.snap.push_event(Level::Info, "Audio input is back: resuming in a new take");
-                self.resume = !self.start_take();
+                self.resume = self.start_take().is_err();
                 self.resume_retry = now + RESUME_RETRY;
                 self.resume_blocked = false;
             } else if !self.resume_blocked {
@@ -541,11 +545,11 @@ impl Live {
 }
 
 impl Live {
-    /// Starts a take; whether one is running afterwards.
-    fn start_take(&mut self) -> bool {
+    /// Starts a take, or says why not (also as an event).
+    fn start_take(&mut self) -> Reply {
         let Some(cap) = self.audio.cap.as_ref() else {
             self.snap.push_event(Level::Warn, "REC: no audio input open");
-            return false;
+            return Err("No audio input is open.".into());
         };
         let (sample_rate, channels) = (cap.sample_rate, cap.channels);
         // The take's first sample is the one after the last sample drained,
@@ -553,7 +557,7 @@ impl Live {
         let now = Instant::now();
         let Some(t0) = self.audio.drained_at else {
             self.snap.push_event(Level::Warn, "REC: the audio input has not delivered audio yet, try again");
-            return false;
+            return Err("The audio input has not delivered audio yet. Try again.".into());
         };
         let since = chrono::Duration::from_std(now.saturating_duration_since(t0)).unwrap_or_default();
         let started = Local::now() - since;
@@ -665,7 +669,7 @@ impl Live {
         }
         if writers.is_empty() {
             self.snap.push_event(Level::Error, "REC failed: no destination is usable");
-            return false;
+            return Err("No destination is usable.".into());
         }
         let (n, total) = (writers.len(), self.dests.len());
         self.snap.push_event(
@@ -676,16 +680,31 @@ impl Live {
             ),
         );
         self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
+        self.snap.last_end = None;
         self.snap.next_take = take;
         self.last_take = Some((started.date_naive(), take));
         self.take = Some(Take { writers, failed, skipped, losses_before: self.audio.losses, next_drop_report: now });
-        true
+        Ok(None)
+    }
+
+    fn stop(&mut self, t: Take) {
+        stop_take(t, EndWhy::User, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
     }
 }
 
 /// Ends a take. The files are finished in the background; `tick` reports
 /// each one when it is done.
-fn stop_take(take: Take, losses: Losses, closing: &mut Vec<Writer>, dests: &[Dest], snap: &mut Snapshot) {
+fn stop_take(take: Take, why: EndWhy, losses: Losses, closing: &mut Vec<Writer>, dests: &[Dest], snap: &mut Snapshot) {
+    if let Some(rec) = snap.recording.take() {
+        let incomplete = take.failed.iter().chain(&take.skipped).map(|&d| dests[d].dir.display().to_string());
+        snap.last_end = Some(TakeEnd {
+            take: rec.take,
+            why,
+            length: rec.started.elapsed(),
+            at: Local::now().time(),
+            incomplete: incomplete.collect(),
+        });
+    }
     let dropped = losses.dropped - take.losses_before.dropped;
     let gaps = losses.gaps - take.losses_before.gaps;
     if dropped > 0 || gaps > 0 {
@@ -717,9 +736,8 @@ impl Source for Live {
     fn finish(&mut self) {
         self.resume = false;
         if let Some(t) = self.take.take() {
-            self.snap.recording = None;
             self.snap.push_event(Level::Info, "Wildtrack is stopping: ending the take");
-            stop_take(t, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
+            self.stop(t);
         }
         let give_up = Instant::now() + FINISH_WITHIN;
         while !self.closing.is_empty() && Instant::now() < give_up {
@@ -728,30 +746,46 @@ impl Source for Live {
         }
     }
 
-    fn command(&mut self, cmd: Command) {
+    fn note(&mut self, level: Level, text: String) {
+        self.snap.push_event(level, text);
+    }
+
+    fn command(&mut self, cmd: Command) -> Reply {
+        let running = self.snap.recording.as_ref().map(|r| r.take);
         match cmd {
             Command::ToggleRecord => {
                 // A bounced or repeated key must not stop the take it started.
                 let now = Instant::now();
                 if self.last_toggle.is_some_and(|t| now.duration_since(t) < TOGGLE_GUARD) {
-                    return;
+                    return Err("Pressed twice".into());
                 }
                 self.last_toggle = Some(now);
                 match self.take.take() {
-                    Some(t) => {
-                        self.snap.recording = None;
-                        stop_take(t, self.audio.losses, &mut self.closing, &self.dests, &mut self.snap);
-                    }
+                    Some(t) => self.stop(t),
                     None if self.resume => {
                         self.resume = false;
                         self.snap.rec_waiting = false;
                         self.snap.push_event(Level::Info, "Resume cancelled");
                     }
-                    None => {
-                        self.start_take();
-                    }
+                    None => return self.start_take(),
                 }
             }
+            Command::StartRecord => {
+                if let Some(take) = running {
+                    return Err(format!("T{take:03} is already recording."));
+                }
+                if self.resume {
+                    return Err("The audio input is gone. Recording resumes by itself when it is back.".into());
+                }
+                return self.start_take();
+            }
+            Command::StopRecord { take } => match self.take.take() {
+                Some(t) if running == Some(take) => self.stop(t),
+                other => {
+                    self.take = other;
+                    return Err(format!("T{take:03} is not recording any more."));
+                }
+            },
             Command::TerminalLost => {
                 let text = match self.take.is_some() || self.resume {
                     true => "Screen lost: recording goes on. To stop it: `pkill wildtrack` from a new login",
@@ -762,9 +796,11 @@ impl Source for Live {
             Command::Mark => {
                 let at = self.snap.master().and_then(|m| m.timecode).map_or("no timecode".into(), |t| t.to_string());
                 self.snap.push_event(Level::Info, format!("MARK at {at}"));
+                return Ok(Some(at));
             }
             Command::SimulateFault(_) => {}
         }
+        Ok(None)
     }
 }
 
@@ -790,6 +826,8 @@ fn empty_snapshot() -> Snapshot {
         rate: FrameRate::FPS_25,
         rate_assumed: false,
         free_secs: None,
+        position: None,
+        drop_frame: false,
     };
     Snapshot {
         recording: None,
@@ -807,6 +845,7 @@ fn empty_snapshot() -> Snapshot {
         audio_in: MicInStatus { device: "not open".into(), sample_rate: 0, open: false },
         ble_link: BleLink { connected: false, rssi_dbm: None },
         destinations: Vec::new(),
+        last_end: None,
         events: Default::default(),
         events_total: 0,
         demo: false,
@@ -1381,10 +1420,10 @@ mod tests {
         let mut engine = crate::engine::Engine::spawn(move || Live::new(config), starting_snapshot(), None).unwrap();
         let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
         sleep(1500);
-        engine.command(Command::ToggleRecord);
+        let _ = engine.command(Command::ToggleRecord);
         // As if the terminal hangs: nobody asks for the state for 2 s.
         sleep(2000);
-        engine.command(Command::ToggleRecord);
+        let _ = engine.command(Command::ToggleRecord);
         sleep(500);
         let events: Vec<String> = engine.snapshot().events.iter().map(|e| e.text.clone()).collect();
         for e in &events {

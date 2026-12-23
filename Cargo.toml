@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 btleplug = "0.13.7"
 bwavfile = "2.0.2"
 chrono = "0.4.46"
@@ -13,14 +14,21 @@ cpal = "0.18.2"
 dji-device = { git = "https://github.com/ShadowBitBasher/DJI-Mic-Control", rev = "9ba76880807a71d4eaba74c785dbee186a98f43b", version = "1.1.0", package = "device" }
 fs4 = "1.1.1"
 futures-util = "0.3.34"
+getrandom = "0.4.4"
 hound = "3.5.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 rtrb = "0.4.1"
 rustix = { version = "1.1.7", features = ["event", "fs", "stdio"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 signal-hook = "0.4.6"
 timecode-tools = "0.1.0"
-tokio = { version = "1.55.0", features = ["rt", "macros", "time"] }
+tokio = { version = "1.55.0", features = ["rt", "macros", "time", "net", "sync"] }
 uuid = "1.30.0"
+
+[dev-dependencies]
+# The WebSocket client of the web tests; axum already builds this version.
+tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
