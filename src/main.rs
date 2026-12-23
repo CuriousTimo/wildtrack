@@ -1,4 +1,6 @@
 mod demo;
+#[allow(dead_code)] // wired to live capture in D6
+mod ltc;
 mod state;
 mod timecode;
 mod tui;

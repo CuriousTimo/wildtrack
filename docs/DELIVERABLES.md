@@ -37,13 +37,21 @@ Uses the ShadowBitBasher `protocol` and `device` crates.
   - An unplug/replug is detected and recovered without restarting.
 - **Needs:** D1, the DJI receiver + Mic 2 TX + Mic Mini TX.
 
-### D5. LTC decoder tied to samples ⬜
+### D5. LTC decoder tied to samples 🟨
 Uses a chosen LTC crate (`timecode-tools` preferred). It decodes the mic-in stream into SMPTE TC + frame rate and tags each frame with the sample index of its sync word.
 - **Done when:**
   - A unit test decodes a generated LTC file at 25, 24, 23.976 and 29.97 fps.
   - On hardware, TC matches the TC-1 and the frame rate is detected correctly.
   - It reports NOSIG within 1 s of pulling the cable.
 - **Needs:** D2, D3.
+- **Progress:** the software part is done in `src/ltc.rs`, on top of `timecode-tools`. Tests cover:
+  - 25/24/23.976/29.97 DF and non-drop/30 fps, where 23.976 and 29.97 are told apart from 24 and 30 by measured frame spacing
+  - mic level with noise
+  - loss → relock, and jumps
+  - LTC on the 2nd channel
+  - sample → timecode for bext
+
+  Still open: the hardware check on the TC-1.
 
 ### D6. TUI on live data (phase 1) ⬜
 A real `Source` replaces the demo for audio, DJI and LTC: meters come from real peaks/RMS and the LTC row shows real lock state. `--demo` keeps working.
@@ -101,8 +109,8 @@ The BLE row, the RSSI and the LTC−BLE offset come from real data.
 
 | Topic | Status |
 |---|---|
-| LTC crate | `timecode-tools` (MIT) preferred over `x42ltc` (LGPL, unmaintained); decide in D5. |
-| Own `timecode.rs` | Replace with `vtc` or `timecode-tools` once the LTC crate is chosen. |
+| LTC crate | Decided: `timecode-tools` (MIT). |
+| Own `timecode.rs` | Kept for now: `timecode-tools` cannot express 23.976 vs 24, which ours can (rational rate). Revisit once BWF/iXML needs more. |
 | License wording | `GPL-3.0-or-later` chosen; switch to `GPL-3.0-only` if strict v3 is wanted. |
 | Display | Parked: SSD1306 OLED vs. 3.5" SPI TFT (ILI9486). |
 | 40-pin header | Pin table comes from a community source. I2C on pins 3/5 is unverified; check the IO voltage jumper R21/R22 (must be 3.3 V). |
