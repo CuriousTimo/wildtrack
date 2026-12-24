@@ -16,6 +16,7 @@ Timecode comes in over a wire as **LTC** (from any timecode box, on any audio in
 - **Terminal UI** over SSH, with the same information and controls.
 - **Robust:** the recorder never waits for a screen or a browser. A lost input closes the take and recording resumes in a new one; lost audio is replaced by silence of the same length so timecode stays right.
 - **Runs as a system service**, without a screen, from boot.
+- **Touch screen on the recorder** (optional, `--panel`): a 3.5" SPI display with REC, MARK, timecode and levels; see [PI-SETUP](docs/PI-SETUP.md#the-touch-screen-optional).
 - **DJI Mic receivers** (USB-C Mobile Receiver): put into stereo mode automatically, with gain, battery and RF status shown.
 - Works with any audio input ALSA (Linux) or CoreAudio (macOS) can open.
 

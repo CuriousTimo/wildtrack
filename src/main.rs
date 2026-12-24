@@ -11,6 +11,8 @@ mod live;
 mod ltc;
 mod ltc_file;
 mod meters;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // it draws on Linux only
+mod panel;
 mod recorder;
 mod settings;
 mod state;
@@ -120,6 +122,11 @@ struct Cli {
     /// needs --web-pin, as there is no screen to show a random PIN on.
     #[arg(long)]
     headless: bool,
+
+    /// Use the 3.5" SPI touch screen (scripts/pi-display.sh) as the
+    /// recorder's own screen, next to the terminal UI or --headless.
+    #[arg(long)]
+    panel: bool,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -238,6 +245,7 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
     let signals = tui::Signals::install()?;
     let demo = cli.demo;
     let headless = cli.headless;
+    let with_panel = cli.panel;
     let mut cli = cli;
     let web_pin = match (cli.web, cli.web_pin.take()) {
         (Some(addr), Some(pin)) => Some((addr, pin)),
@@ -270,6 +278,14 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
         Err(e) => {
             engine.remote().note(Level::Warn, format!("No web GUI ({addr}: {e})"));
             footer = Some("web off".to_string());
+            None
+        }
+    });
+    // Neither is the touch screen.
+    let _panel = with_panel.then(|| panel::Panel::start(engine.remote())).and_then(|started| match started {
+        Ok(panel) => Some(panel),
+        Err(e) => {
+            engine.remote().note(Level::Warn, format!("No touch screen ({e})"));
             None
         }
     });

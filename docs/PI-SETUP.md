@@ -117,6 +117,24 @@ Join the network `Wildtrack` on the phone with the printed password and open `ht
 
 **Tested** in a Debian 12 virtual machine with simulated wifi, not on the board: joining, a wrong password, the web GUI, a reboot, and falling back when a channel or the whole network fails. Which wifi chip the CM4 has, and whether its driver can really do this, is still **unverified**; real phones are untested too.
 
+### The touch screen (optional)
+
+A 3.5" SPI display of 480×320 with an XPT2046 touch controller ("3.5inch RPi Display", ILI9486) on pins 1–26 can be the recorder's own screen. Once the service above is installed:
+
+```sh
+sudo ./pi-display.sh install && sudo reboot   # the drivers; then text shows on the screen
+sudo ./pi-display.sh gui on                   # Wildtrack on the screen, now and at every boot
+```
+
+![The touch screen: standby, recording, setup, scene and take](img/touch-screen.png)
+
+- It shows only what is needed on set: the state and take, the timecode, a level per mic, and a yellow bar when something is wrong. Files, events and device details are in the web GUI.
+- **REC** starts with a tap, **STOP** needs a one-second hold. **SETUP** (not during a take) has scene and take, the inputs, BLE timecode and the frame rate.
+- The first touch starts the calibration: touch four crosses. It is kept in `~/.config/wildtrack/touch.toml`. If the touch is ever so far off that no button works, hold any spot for 8 seconds in standby to calibrate again.
+- `gui off` gives the screen back to the text console, `remove` turns it off. Upside down? `install --rotate 270`, reboot, and calibrate again.
+- Do not use the `LCD-show` scripts sold with these screens: they are for a Raspberry Pi and overwrite boot files.
+- The fonts in the program are DejaVu Sans, free to embed (Bitstream Vera licence).
+
 ## 5. Tonight's test plan
 
 Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
@@ -140,7 +158,7 @@ Run these on the Pi, over SSH, in order. Each step maps to a deliverable.
 | D16: wifi and BLE | With the wifi on, run `wildtrack ble scan` | The UltraSync BLUE still shows up: wifi and Bluetooth probably share one chip. |
 | D7: BLE | `wildtrack ble scan`, then `wildtrack ble dump <name or address>` | The UltraSync BLUE shows up; save the dump output for `docs/ultrasync-ble.md`. |
 
-For `-d` / `--audio-device` / `--ltc-device`, give the device's **id** as `wildtrack devices` prints it (for example `hw:CARD=Receiver,DEV=0`, or just its start `hw:CARD=Receiver`), or any part of its name. On Linux one card shows up several times under the same name (`hw:`, `plughw:`, `sysdefault:`, …); only the id tells them apart, and a name picks the first one listed. Use the `hw:` id. If it offers 16-bit only (the events say so), use the `plughw:` id of the same card: ALSA then converts packed 24-bit, which the audio library cannot open directly.
+For `-d` / `--audio-device` / `--ltc-device`, give the device's **id** as `wildtrack devices` prints it (for example `hw:CARD=Receiver,DEV=0`, or just its start `hw:CARD=Receiver`), or any part of its name. On Linux one card shows up several times under the same name (`hw:`, `plughw:`, `sysdefault:`, …); only the id tells them apart, and a name picks the first one listed. Use the `hw:` id. If its only format is packed 24-bit, which the audio library cannot open (the DJI receiver), Wildtrack uses the `plughw:` device of the same card by itself. If it offers 16-bit only (the events say so), use the `plughw:` id of the same card: ALSA then converts packed 24-bit, which the audio library cannot open directly.
 
 ## If something fails
 

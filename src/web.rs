@@ -145,8 +145,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The web is the least urgent thing in the program.
-fn lower_priority() {
+/// For the screens' threads: they are the least urgent thing in the program.
+pub fn lower_priority() {
     // SAFETY: plain system call without pointers. On Linux "process 0" is
     // the calling thread, so only this thread becomes nicer.
     #[cfg(target_os = "linux")]
