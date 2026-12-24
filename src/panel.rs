@@ -15,6 +15,7 @@ mod gfx;
 
 use std::collections::HashSet;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +48,13 @@ const LEVELS: [(f32, Color, Color); 3] =
     [(-12.0, 0x2fbf4a, 0x175626), (-6.0, 0xffd21f, 0x735f0e), (0.0, 0xff3b4e, 0x731b23)];
 const FLOOR: f32 = -60.0;
 
-/// The driver sends changed rows only; more often than this it cannot.
-const FRAME: Duration = Duration::from_millis(80);
+/// 25 pictures a second. The driver sends changed rows only, as fast as the
+/// SPI clock allows (`pi-display.sh install --speed`), and skips the rest.
+const FRAME: Duration = Duration::from_millis(40);
+/// The meters are sent less often than that. The driver sends every row
+/// from the first to the last that changed, so with the meters in it a
+/// picture takes twice as long, and the timecode would run half as smoothly.
+const METERS: Duration = Duration::from_millis(200);
 /// How long STOP must be held.
 const HOLD: Duration = Duration::from_millis(900);
 /// Holding any spot this long starts the touch calibration: the way out
@@ -213,7 +219,7 @@ fn run(remote: &Remote, stop: &AtomicBool) {
             draw_at = now + FRAME;
             ui.draw(&mut canvas, &snap, stale, now);
             if let Some(s) = &mut screen {
-                s.show(&canvas.px);
+                s.show(&canvas.px, ui.rows_later(now));
             }
         }
     }
@@ -221,7 +227,7 @@ fn run(remote: &Remote, stop: &AtomicBool) {
     canvas.clear(BG);
     canvas.text_mid(Rect::new(0, 0, W, H), 24, true, MID, "Wildtrack stopped");
     if let Some(s) = &mut screen {
-        s.show(&canvas.px);
+        s.show(&canvas.px, 0..0);
     }
 }
 
@@ -483,6 +489,8 @@ struct Ui {
     /// Which alert is shown, when there are several.
     alert: usize,
     touched: Instant,
+    /// When the meters are sent again.
+    meters_at: Instant,
 }
 
 impl Ui {
@@ -495,6 +503,7 @@ impl Ui {
             dismissed: HashSet::new(),
             alert: 0,
             touched: Instant::now(),
+            meters_at: Instant::now(),
         }
     }
 
@@ -724,6 +733,15 @@ impl Ui {
             return Some(Command::StopRecord { take });
         }
         None
+    }
+
+    /// The rows of this picture that can wait for a later one.
+    fn rows_later(&mut self, now: Instant) -> Range<usize> {
+        if matches!(self.page, Page::Main) && now < self.meters_at {
+            return ALERT.y as usize..MARK.y as usize;
+        }
+        self.meters_at = now + METERS;
+        0..0
     }
 
     /// How far STOP has been held, 0 to 1.

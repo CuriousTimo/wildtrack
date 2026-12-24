@@ -3,6 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -83,10 +84,14 @@ impl Screen {
         unsafe { std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), self.map.add(y * self.stride), w * 2) };
     }
 
-    /// Shows the picture: `w * h` pixels.
-    pub fn show(&mut self, px: &[Color]) {
+    /// Shows the picture: `w * h` pixels. Rows in `later` stay as they are
+    /// until a picture that does not hold them back.
+    pub fn show(&mut self, px: &[Color], later: Range<usize>) {
         let w = self.w as usize;
         for (y, row) in px.chunks_exact(w).enumerate().take(self.h as usize) {
+            if later.contains(&y) {
+                continue;
+            }
             let mut changed = false;
             for (old, &c) in self.shown[y * w..].iter_mut().zip(row) {
                 let new = (c >> 8 & 0xf800 | c >> 5 & 0x07e0 | c >> 3 & 0x001f) as u16;

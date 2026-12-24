@@ -79,6 +79,20 @@ fn nothing_can_be_done_on_old_data() {
 }
 
 #[test]
+fn the_timecode_goes_before_the_meters() {
+    let (mut ui, now) = (Ui::new(true), Instant::now() + T0);
+    let timecode = 59..59 + Canvas::timecode_h(442) as usize;
+    assert!(ui.rows_later(now).is_empty(), "the first picture is whole");
+    let later = ui.rows_later(now + FRAME);
+    assert!(later.start >= timecode.end && later.end <= REC.y as usize && !later.is_empty());
+    assert!(ui.rows_later(now + METERS).is_empty(), "the meters get their turn");
+    // A page that opens is drawn at once.
+    ui.rows_later(now + METERS + FRAME);
+    ui.page = Page::Menu(0);
+    assert!(ui.rows_later(now + METERS + FRAME).is_empty());
+}
+
+#[test]
 fn a_take_brings_the_main_screen_back() {
     let (mut ui, now) = (Ui::new(true), Instant::now());
     assert_eq!(tap(&mut ui, &snap(), SETUP, now), Some(Command::ListDevices));

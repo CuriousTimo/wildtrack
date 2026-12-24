@@ -3,7 +3,9 @@
 # XPT2046 touch controller) on pins 1-26 of the Orange Pi CM4 Base Board.
 # Run ON THE PI with sudo:
 #
-#   sudo ./pi-display.sh install [--rotate 90]   turn it on (0, 90, 180 or 270)
+#   sudo ./pi-display.sh install [--rotate 90] [--speed 16]
+#                                                turn it on: 0, 90, 180 or 270
+#                                                degrees; SPI clock in MHz, 8 to 48
 #   sudo ./pi-display.sh status                  what the kernel sees
 #   sudo ./pi-display.sh remove                  turn it off again
 #   sudo ./pi-display.sh gui on                  show Wildtrack on it (the service of pi-service.sh)
@@ -77,12 +79,12 @@ overlay_source() {
 				reg = <0>;
 				pinctrl-names = "default";
 				pinctrl-0 = <&wt_lcd_pins>;
-				spi-max-frequency = <16000000>;
+				spi-max-frequency = <$(($2 * 1000000))>;
 				rotate = <$1>;
 				/* the driver sets register 0x36 again, without this
 				   with red and blue swapped */
 				bgr;
-				fps = <30>;
+				fps = <50>;
 				buswidth = <8>;
 				regwidth = <16>;
 				txbuflen = <32768>;
@@ -123,19 +125,21 @@ EOF
 }
 
 install() {
-    local rotate=90 work base found=""
+    local rotate=90 speed=16 work base found=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --rotate) rotate="${2:?--rotate needs 0, 90, 180 or 270}"; shift 2 ;;
+            --speed) speed="${2:?--speed needs a number of MHz}"; shift 2 ;;
             *) die "unknown option $1" ;;
         esac
     done
+    [[ "$speed" =~ ^[1-9][0-9]?$ ]] && ((speed >= 8 && speed <= 48)) || die "--speed is 8 to 48 (MHz)"
     [[ "$rotate" =~ ^(0|90|180|270)$ ]] || die "--rotate is 0, 90, 180 or 270"
     need_root
     work="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '$work'" EXIT
-    overlay_source "$rotate" >"$work/lcd.dts"
+    overlay_source "$rotate" "$speed" >"$work/lcd.dts"
     dtc -q -@ -I dts -O dtb -o "$work/lcd.dtbo" "$work/lcd.dts"
     # Try it on this board's device trees before it goes anywhere near a boot.
     for base in /boot/dtb/rockchip/rk3566-orangepi-cm4*.dtb; do

@@ -131,6 +131,7 @@ sudo ./pi-display.sh gui on                   # Wildtrack on the screen, now and
 - It shows only what is needed on set: the state and take, the timecode, a level per mic, and a yellow bar when something is wrong. Files, events and device details are in the web GUI.
 - **REC** starts with a tap, **STOP** needs a one-second hold. **SETUP** (not during a take) has scene and take, the inputs, low cut and noise cancelling of the DJI mics, BLE timecode and the frame rate.
 - The first touch starts the calibration: touch four crosses. It is kept in `~/.config/wildtrack/touch.toml`. If the touch is ever so far off that no button works, hold any spot for 8 seconds in standby to calibrate again.
+- Movement not smooth? `install --speed 20` and a reboot raises the SPI clock (32 was too fast for the screen this was tried on; give `--rotate` again too if you used it). If the picture then shows wrong colours, stripes or stays white, go back with `install --speed 16`.
 - Red looks blue? The overlay was installed by an older `pi-display.sh`: copy the new one over, run `install` again and reboot.
 - `gui off` gives the screen back to the text console, `remove` turns it off. Upside down? `install --rotate 270`, reboot, and calibrate again.
 - Do not use the `LCD-show` scripts sold with these screens: they are for a Raspberry Pi and overwrite boot files.
