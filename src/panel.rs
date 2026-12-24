@@ -12,9 +12,11 @@
 #[cfg(target_os = "linux")]
 mod device;
 mod gfx;
+mod info;
 
 use std::collections::HashSet;
 use std::io;
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +32,7 @@ use crate::recorder::take_label;
 use crate::settings::{self, ProjectRate, RATES, Settings};
 use crate::state::{Command, DestState, DjiSetting, EndWhy, Level, Reply, Snapshot, TcLock};
 use gfx::{Canvas, Color, Rect};
+use info::Info;
 
 const W: i32 = 480;
 const H: i32 = 320;
@@ -64,6 +67,8 @@ const ANSWER_WITHIN: Duration = Duration::from_millis(2500);
 const NOTE_FOR: Duration = Duration::from_secs(5);
 /// Without a touch the setup pages go back to the main screen.
 const IDLE: Duration = Duration::from_secs(60);
+/// How often the info page is brought up to date.
+const INFO: Duration = Duration::from_secs(1);
 const REOPEN: Duration = Duration::from_secs(2);
 /// A finger that lets go for less than this is still pressing: resistive
 /// screens drop out now and then.
@@ -100,12 +105,13 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn start(remote: Remote) -> io::Result<Self> {
+    /// `web` is where the web GUI listens, for the info page.
+    pub fn start(remote: Remote, web: Option<SocketAddr>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::Builder::new().name("panel".into()).spawn(move || {
             crate::web::lower_priority();
-            run(&remote, &stopping);
+            run(&remote, web, &stopping);
         })?;
         Ok(Self { stop, thread: Some(thread) })
     }
@@ -121,15 +127,17 @@ impl Drop for Panel {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(remote: &Remote, _stop: &AtomicBool) {
+fn run(remote: &Remote, _web: Option<SocketAddr>, _stop: &AtomicBool) {
     remote.note(Level::Warn, "No touch screen: --panel works on Linux only");
 }
 
 #[cfg(target_os = "linux")]
-fn run(remote: &Remote, stop: &AtomicBool) {
+fn run(remote: &Remote, web: Option<SocketAddr>, stop: &AtomicBool) {
     let path = calibration_path();
     let mut calibration = path.as_deref().and_then(Calibration::load);
     let mut ui = Ui::new(calibration.is_some());
+    ui.web = web;
+    let (mut info, mut info_at) = (info::Reader::default(), Instant::now());
     let mut canvas = Canvas::new(W, H);
     let (mut screen, mut touch) = (None, None);
     let (mut try_at, mut told) = (Instant::now(), false);
@@ -217,6 +225,10 @@ fn run(remote: &Remote, stop: &AtomicBool) {
         }
         if now >= draw_at {
             draw_at = now + FRAME;
+            if matches!(ui.page, Page::Info) && now >= info_at {
+                info_at = now + INFO;
+                ui.info = info.read();
+            }
             ui.draw(&mut canvas, &snap, stale, now);
             if let Some(s) = &mut screen {
                 s.show(&canvas.px, ui.rows_later(now));
@@ -402,6 +414,7 @@ enum Item {
     Ble,
     Rate,
     Touch,
+    Info,
 }
 
 impl Item {
@@ -415,8 +428,17 @@ impl Item {
     }
 }
 
-const MENU: [Item; 8] =
-    [Item::Slate, Item::Record, Item::Ltc, Item::LowCut, Item::NoiseCancel, Item::Ble, Item::Rate, Item::Touch];
+const MENU: [Item; 9] = [
+    Item::Slate,
+    Item::Record,
+    Item::Ltc,
+    Item::LowCut,
+    Item::NoiseCancel,
+    Item::Ble,
+    Item::Rate,
+    Item::Touch,
+    Item::Info,
+];
 
 /// The menu now: without what the microphones do not offer.
 fn menu(s: &Snapshot) -> Vec<Item> {
@@ -441,6 +463,8 @@ enum Page {
     },
     /// The touches so far, in the controller's units.
     Calibrate(Vec<(i32, i32)>),
+    /// About the machine; nothing to set.
+    Info,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,6 +515,9 @@ struct Ui {
     touched: Instant,
     /// When the meters are sent again.
     meters_at: Instant,
+    /// Where the web GUI listens.
+    web: Option<SocketAddr>,
+    info: Info,
 }
 
 impl Ui {
@@ -504,6 +531,8 @@ impl Ui {
             alert: 0,
             touched: Instant::now(),
             meters_at: Instant::now(),
+            web: None,
+            info: Info::default(),
         }
     }
 
@@ -579,6 +608,7 @@ impl Ui {
                 ]);
                 out.extend(keys().map(|(r, c)| (r, Button::Key(c))));
             }
+            Page::Info => out.push((BACK, Button::Back)),
             Page::Calibrate(_) => {}
         }
         out
@@ -653,6 +683,7 @@ impl Ui {
                 let settings = s.settings.as_ref()?;
                 self.page = match item {
                     Item::Touch => Page::Calibrate(Vec::new()),
+                    Item::Info => Page::Info,
                     Item::Slate => Page::Slate {
                         scene: settings.scene.clone().unwrap_or_default(),
                         take: s.take_set.then_some(s.next_take),
@@ -780,6 +811,16 @@ impl Ui {
                 }
             }
             Page::Slate { scene, take } => self.draw_slate(c, s, scene, *take),
+            Page::Info => {
+                self.head(c, "Back", "Info", "");
+                for (i, (label, value)) in info_rows(&self.info, self.web, s).iter().enumerate().take(8) {
+                    let r = Rect::new(6, 52 + i as i32 * 33, 468, 30);
+                    c.fill(r, TRACK);
+                    let end = c.text(r.x + 12, r.y + 21, 15, false, MID, label);
+                    let value = c.fit(value, r.x + r.w - 12 - end - 16, 16, true);
+                    c.text_right(r.x + r.w - 12, r.y + 21, 16, true, INK, &value);
+                }
+            }
             Page::Calibrate(points) => {
                 let text = "Touch the centre of the cross";
                 c.text_mid(Rect::new(0, 130, W, 30), 18, true, INK, text);
@@ -1101,6 +1142,41 @@ fn alerts(s: &Snapshot) -> Vec<Alert> {
     out
 }
 
+/// The lines of the info page, at most eight.
+fn info_rows(info: &Info, web: Option<SocketAddr>, s: &Snapshot) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |label: &str, value: String| out.push((label.into(), value));
+    for (name, ip) in info.nets.iter().take(2) {
+        add(&format!("IP address ({name})"), ip.to_string());
+    }
+    if info.nets.is_empty() {
+        add("IP address", "no network".into());
+    }
+    match (web, info.nets.first()) {
+        (None, _) => add("Web GUI", "off".into()),
+        (Some(at), _) if at.ip().is_loopback() => add("Web GUI", "on this machine only".into()),
+        (Some(at), Some((_, ip))) if at.ip().is_unspecified() => add("Web GUI", format!("http://{ip}:{}", at.port())),
+        (Some(at), None) if at.ip().is_unspecified() => add("Web GUI", format!("port {}", at.port())),
+        (Some(at), _) => add("Web GUI", format!("http://{at}")),
+    }
+    let unknown = || "–".to_string();
+    add("Processor", info.cpu_pct.map_or_else(unknown, |p| format!("{p}%")));
+    add("Temperature", info.temp_c.map_or_else(unknown, |t| format!("{t} °C")));
+    let gb = |kb: u64| kb as f64 / 1024.0 / 1024.0;
+    let memory = info.mem_kb.map(|(used, all)| format!("{:.1} of {:.1} GB used", gb(used), gb(all)));
+    add("Memory", memory.unwrap_or_else(unknown));
+    let time = |secs: u64| match secs / 3600 {
+        h if h >= 48 => format!("{} days", h / 24),
+        h => format!("{h} h {:02} m", secs / 60 % 60),
+    };
+    add(
+        "Recording time left",
+        s.storage_left_secs.map_or_else(|| "no storage".into(), |n| format!("{} h {:02} m", n / 3600, n / 60 % 60)),
+    );
+    add("Switched on for", info.up.map_or_else(unknown, |up| time(up.as_secs())));
+    out
+}
+
 fn item_name(item: Item) -> &'static str {
     match item {
         Item::Slate => "Scene and take",
@@ -1111,13 +1187,14 @@ fn item_name(item: Item) -> &'static str {
         Item::Ble => "BLE timecode",
         Item::Rate => "Frame rate",
         Item::Touch => "Calibrate touch",
+        Item::Info => "Info",
     }
 }
 
 fn menu_row(item: Item, s: &Snapshot) -> Row {
     let value = match item {
         Item::Slate => take_label(s.settings.as_ref().and_then(|x| x.scene.as_deref()), s.next_take),
-        Item::Touch => String::new(),
+        Item::Touch | Item::Info => String::new(),
         _ => choices(item, s).into_iter().find(|r| r.current).map(|r| r.label).unwrap_or_default(),
     };
     Row { label: item_name(item).into(), value, current: false }
@@ -1165,7 +1242,7 @@ fn choices(item: Item, s: &Snapshot) -> Vec<Row> {
         Item::LowCut | Item::NoiseCancel => dji_setting(item, s)
             .map(|x| x.choices.iter().map(|c| plain(c.1, c.0 == x.value)).collect())
             .unwrap_or_default(),
-        Item::Slate | Item::Touch => Vec::new(),
+        Item::Slate | Item::Touch | Item::Info => Vec::new(),
     }
 }
 
@@ -1196,7 +1273,7 @@ fn choose(item: Item, i: usize, s: &Snapshot) -> Option<Settings> {
         },
         Item::Ble => set.ble = i == 1,
         Item::Rate => set.fps = RATES.get(i)?.to_string(),
-        Item::LowCut | Item::NoiseCancel | Item::Slate | Item::Touch => return None,
+        Item::LowCut | Item::NoiseCancel | Item::Slate | Item::Touch | Item::Info => return None,
     }
     Some(set.tidy())
 }

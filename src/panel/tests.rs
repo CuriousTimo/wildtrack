@@ -79,6 +79,30 @@ fn nothing_can_be_done_on_old_data() {
 }
 
 #[test]
+fn the_info_page_tells_how_to_reach_the_recorder() {
+    let (mut ui, now, s) = (Ui::new(true), Instant::now(), snap());
+    tap(&mut ui, &s, SETUP, now);
+    tap(&mut ui, &s, SAVE, now); // more
+    tap(&mut ui, &s, row_rect(2), now);
+    assert!(matches!(ui.page, Page::Info));
+    let web = |info: &Info, at: &str| {
+        let rows = info_rows(info, Some(at.parse().unwrap()), &s);
+        assert!(rows.len() <= 8);
+        rows.into_iter().find(|r| r.0 == "Web GUI").unwrap().1
+    };
+    let mut info = Info::default();
+    assert_eq!(info_rows(&info, None, &s)[0].1, "no network");
+    assert_eq!(web(&info, "0.0.0.0:8080"), "port 8080");
+    for (name, last) in [("end1", 9), ("wlan0", 10), ("usb0", 11)] {
+        info.nets.push((name.into(), [192, 168, 1, last].into()));
+    }
+    assert_eq!(web(&info, "0.0.0.0:8080"), "http://192.168.1.9:8080");
+    assert_eq!(web(&info, "127.0.0.1:8080"), "on this machine only");
+    tap(&mut ui, &s, BACK, now);
+    assert!(matches!(ui.page, Page::Menu(0)));
+}
+
+#[test]
 fn the_timecode_goes_before_the_meters() {
     let (mut ui, now) = (Ui::new(true), Instant::now() + T0);
     let timecode = 59..59 + Canvas::timecode_h(442) as usize;
@@ -139,7 +163,7 @@ fn the_microphones_are_set_from_the_menu() {
     assert_eq!(tap(&mut ui, &s, row_rect(0), now), None, "off already");
     // Without a receiver there is nothing to set.
     s.dji.settings.clear();
-    assert!(menu(&s).len() <= ROWS as usize && !menu(&s).contains(&Item::LowCut));
+    assert!(!menu(&s).contains(&Item::LowCut) && !menu(&s).contains(&Item::NoiseCancel));
 }
 
 #[test]
@@ -186,6 +210,7 @@ fn buttons_do_not_overlap_and_stay_on_the_screen() {
         Page::Main,
         Page::Menu(0),
         Page::Menu(6),
+        Page::Info,
         Page::Pick(Item::Rate, 0),
         Page::Pick(Item::Rate, 6),
         Page::Slate { scene: String::new(), take: None },
@@ -294,6 +319,14 @@ fn panel_pictures() {
         std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
     };
     let mut ui = Ui::new(true);
+    ui.web = Some("0.0.0.0:8080".parse().unwrap());
+    ui.info = Info {
+        nets: vec![("end1".into(), [192, 168, 1, 20].into())],
+        cpu_pct: Some(12),
+        temp_c: Some(58),
+        mem_kb: Some((412_000, 7_873_884)),
+        up: Some(Duration::from_secs(12_000)),
+    };
     show("standby", &ui, &s, false);
     show("rec", &ui, &rec, false);
     show("alert", &ui, &bad, false);
@@ -304,6 +337,7 @@ fn panel_pictures() {
     for (name, page) in [
         ("menu", Page::Menu(0)),
         ("menu2", Page::Menu(6)),
+        ("info", Page::Info),
         ("lowcut", Page::Pick(Item::LowCut, 0)),
         ("input", Page::Pick(Item::Record, 0)),
         ("rate", Page::Pick(Item::Rate, 0)),

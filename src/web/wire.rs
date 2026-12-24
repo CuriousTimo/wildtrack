@@ -477,6 +477,7 @@ mod tests {
         let mut b = demo.snapshot().clone();
         assert_ne!(a.ltc.timecode, b.ltc.timecode);
         b.dji = a.dji.clone(); // the demo's batteries run down as it goes
+        b.ble_link = a.ble_link.clone(); // and a packet may just have come in
         assert_eq!(change_key(&a, false), change_key(&b, false));
         assert_ne!(change_key(&a, false), change_key(&a, true));
         b.ltc.lock = TcLock::Freewheel;

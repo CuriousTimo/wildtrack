@@ -287,13 +287,15 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
         }
     });
     // Neither is the touch screen.
-    let _panel = with_panel.then(|| panel::Panel::start(engine.remote())).and_then(|started| match started {
-        Ok(panel) => Some(panel),
-        Err(e) => {
-            engine.remote().note(Level::Warn, format!("No touch screen ({e})"));
-            None
-        }
-    });
+    let _panel = with_panel.then(|| panel::Panel::start(engine.remote(), _web.as_ref().map(web::Web::addr))).and_then(
+        |started| match started {
+            Ok(panel) => Some(panel),
+            Err(e) => {
+                engine.remote().note(Level::Warn, format!("No touch screen ({e})"));
+                None
+            }
+        },
+    );
     if headless {
         // Stderr goes to the service's journal; the PIN stays out of it.
         let web = footer.as_deref().map_or("no web GUI", |f| f.split(" PIN").next().unwrap_or(f));
