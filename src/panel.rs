@@ -13,6 +13,7 @@
 mod device;
 mod gfx;
 mod info;
+mod splash;
 
 use std::collections::HashSet;
 use std::io;
@@ -33,6 +34,8 @@ use crate::settings::{self, ProjectRate, RATES, Settings};
 use crate::state::{Command, DestState, DjiSetting, EndWhy, Level, Reply, Snapshot, TcLock};
 use gfx::{Canvas, Color, Rect};
 use info::Info;
+#[cfg(target_os = "linux")]
+pub use splash::run as splash;
 
 const W: i32 = 480;
 const H: i32 = 320;
@@ -85,6 +88,7 @@ const BACK: Rect = Rect::new(6, 6, 96, 38);
 const SAVE: Rect = Rect::new(378, 6, 96, 38);
 const TAKE_LESS: Rect = Rect::new(286, 52, 48, 42);
 const TAKE_MORE: Rect = Rect::new(426, 52, 48, 42);
+const OFF: Rect = Rect::new(110, 170, 260, 76);
 const ROWS: i32 = 6;
 const KEYS: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM.<"];
 /// Where the calibration asks for a touch.
@@ -98,6 +102,14 @@ struct Raw {
     y: i32,
 }
 
+/// Where the web GUI listens, and its PIN: whoever stands at the recorder
+/// may know it.
+#[derive(Clone)]
+pub struct WebAt {
+    pub addr: SocketAddr,
+    pub pin: String,
+}
+
 /// The running screen. Dropping it leaves "stopped" on the display.
 pub struct Panel {
     stop: Arc<AtomicBool>,
@@ -106,7 +118,7 @@ pub struct Panel {
 
 impl Panel {
     /// `web` is where the web GUI listens, for the info page.
-    pub fn start(remote: Remote, web: Option<SocketAddr>) -> io::Result<Self> {
+    pub fn start(remote: Remote, web: Option<WebAt>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::Builder::new().name("panel".into()).spawn(move || {
@@ -127,12 +139,12 @@ impl Drop for Panel {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(remote: &Remote, _web: Option<SocketAddr>, _stop: &AtomicBool) {
+fn run(remote: &Remote, _web: Option<WebAt>, _stop: &AtomicBool) {
     remote.note(Level::Warn, "No touch screen: --panel works on Linux only");
 }
 
 #[cfg(target_os = "linux")]
-fn run(remote: &Remote, web: Option<SocketAddr>, stop: &AtomicBool) {
+fn run(remote: &Remote, web: Option<WebAt>, stop: &AtomicBool) {
     let path = calibration_path();
     let mut calibration = path.as_deref().and_then(Calibration::load);
     let mut ui = Ui::new(calibration.is_some());
@@ -144,13 +156,14 @@ fn run(remote: &Remote, web: Option<SocketAddr>, stop: &AtomicBool) {
     let mut finger = Finger::default();
     let mut answer: Option<Waiting> = None;
     let mut draw_at = Instant::now();
+    let mut going = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         // At boot the screen's driver may load after Wildtrack has started.
         if (screen.is_none() || touch.is_none()) && now >= try_at {
             try_at = now + REOPEN;
             if screen.is_none() {
-                match device::Screen::open() {
+                match device::Screen::open(device::Owner::Recorder) {
                     Ok(s) if (s.w, s.h) == (W, H) => {
                         remote.note(Level::Info, "Touch screen on");
                         screen = Some(s);
@@ -223,6 +236,16 @@ fn run(remote: &Remote, web: Option<SocketAddr>, stop: &AtomicBool) {
             answer = None;
             draw_at = now;
         }
+        if ui.power == Power::OffAsked {
+            ui.power = Power::GoingOff;
+            remote.note(Level::Info, format!("Switching off, asked on {WHO}"));
+            going = Some(switch_off());
+        }
+        if let Some(Err(why)) = going.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            remote.note(Level::Error, format!("Not switched off: {why}"));
+            ui.power = Power::On;
+            ui.say("Could not switch off. See the events", now);
+        }
         if now >= draw_at {
             draw_at = now + FRAME;
             if matches!(ui.page, Page::Info) && now >= info_at {
@@ -236,8 +259,12 @@ fn run(remote: &Remote, web: Option<SocketAddr>, stop: &AtomicBool) {
         }
     }
     // What was on the screen must not pass for live.
-    canvas.clear(BG);
-    canvas.text_mid(Rect::new(0, 0, W, H), 24, true, MID, "Wildtrack stopped");
+    if ui.power == Power::On {
+        canvas.clear(BG);
+        canvas.text_mid(Rect::new(0, 0, W, H), 24, true, MID, "Wildtrack stopped");
+    } else {
+        going_off(&mut canvas);
+    }
     if let Some(s) = &mut screen {
         s.show(&canvas.px, 0..0);
     }
@@ -415,6 +442,7 @@ enum Item {
     Rate,
     Touch,
     Info,
+    Off,
 }
 
 impl Item {
@@ -428,7 +456,7 @@ impl Item {
     }
 }
 
-const MENU: [Item; 9] = [
+const MENU: [Item; 10] = [
     Item::Slate,
     Item::Record,
     Item::Ltc,
@@ -438,6 +466,7 @@ const MENU: [Item; 9] = [
     Item::Rate,
     Item::Touch,
     Item::Info,
+    Item::Off,
 ];
 
 /// The menu now: without what the microphones do not offer.
@@ -465,6 +494,18 @@ enum Page {
     Calibrate(Vec<(i32, i32)>),
     /// About the machine; nothing to set.
     Info,
+    /// Switch the machine off?
+    Off,
+}
+
+/// Switching the machine off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Power {
+    On,
+    /// Asked for here; `run` passes it on.
+    OffAsked,
+    /// The system is on its way down.
+    GoingOff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +513,7 @@ enum Button {
     Mark,
     Rec,
     Setup,
+    Off,
     Alert,
     Back,
     Save,
@@ -516,8 +558,9 @@ struct Ui {
     /// When the meters are sent again.
     meters_at: Instant,
     /// Where the web GUI listens.
-    web: Option<SocketAddr>,
+    web: Option<WebAt>,
     info: Info,
+    power: Power,
 }
 
 impl Ui {
@@ -533,6 +576,7 @@ impl Ui {
             meters_at: Instant::now(),
             web: None,
             info: Info::default(),
+            power: Power::On,
         }
     }
 
@@ -609,6 +653,7 @@ impl Ui {
                 out.extend(keys().map(|(r, c)| (r, Button::Key(c))));
             }
             Page::Info => out.push((BACK, Button::Back)),
+            Page::Off => out.extend([(BACK, Button::Back), (OFF, Button::Off)]),
             Page::Calibrate(_) => {}
         }
         out
@@ -652,6 +697,10 @@ impl Ui {
                         _ => None,
                     };
                 }
+                if on == Button::Off {
+                    self.say("Hold it for one second", now);
+                    return None;
+                }
                 self.tap(on, s, stale, now)
             }
         }
@@ -684,6 +733,7 @@ impl Ui {
                 self.page = match item {
                     Item::Touch => Page::Calibrate(Vec::new()),
                     Item::Info => Page::Info,
+                    Item::Off => Page::Off,
                     Item::Slate => Page::Slate {
                         scene: settings.scene.clone().unwrap_or_default(),
                         take: s.take_set.then_some(s.next_take),
@@ -763,6 +813,11 @@ impl Ui {
             press.on = None;
             return Some(Command::StopRecord { take });
         }
+        // Only from its own page, and that one is gone once a take runs.
+        if self.calibrated && matches!(self.page, Page::Off) && press.on == Some(Button::Off) && held >= HOLD {
+            press.on = None;
+            self.power = Power::OffAsked;
+        }
         None
     }
 
@@ -775,10 +830,10 @@ impl Ui {
         0..0
     }
 
-    /// How far STOP has been held, 0 to 1.
+    /// How far STOP or "switch off" has been held, 0 to 1.
     fn hold(&self, now: Instant) -> f32 {
         match &self.press {
-            Some(p) if p.on == Some(Button::Rec) && p.take.is_some() => {
+            Some(p) if p.on == Some(Button::Off) || p.on == Some(Button::Rec) && p.take.is_some() => {
                 (now.duration_since(p.since).as_secs_f32() / HOLD.as_secs_f32()).min(1.0)
             }
             _ => 0.0,
@@ -792,6 +847,9 @@ impl Ui {
     }
 
     fn draw(&self, c: &mut Canvas, s: &Snapshot, stale: bool, now: Instant) {
+        if self.power != Power::On {
+            return going_off(c);
+        }
         c.clear(BG);
         match &self.page {
             Page::Main => self.draw_main(c, s, stale, now),
@@ -811,9 +869,19 @@ impl Ui {
                 }
             }
             Page::Slate { scene, take } => self.draw_slate(c, s, scene, *take),
+            Page::Off => {
+                self.head(c, "Back", "Switch off", "");
+                c.text_mid(Rect::new(0, 80, W, 30), 18, true, INK, "Switch the recorder off?");
+                c.text_mid(Rect::new(0, 112, W, 26), 15, false, MID, "To start it again, unplug it and plug it in.");
+                c.frame(OFF, 7, 2, INK, BG);
+                let done = ((OFF.w - 8) as f32 * self.hold(now)) as i32;
+                c.fill(Rect::new(OFF.x + 4, OFF.y + 4, done, OFF.h - 8), LINE);
+                c.text_mid(Rect::new(OFF.x, OFF.y + 10, OFF.w, 34), 22, true, INK, "SWITCH OFF");
+                c.text_mid(Rect::new(OFF.x, OFF.y + 46, OFF.w, 18), 13, false, INK, "Hold 1 second");
+            }
             Page::Info => {
                 self.head(c, "Back", "Info", "");
-                for (i, (label, value)) in info_rows(&self.info, self.web, s).iter().enumerate().take(8) {
+                for (i, (label, value)) in info_rows(&self.info, self.web.as_ref(), s).iter().enumerate().take(8) {
                     let r = Rect::new(6, 52 + i as i32 * 33, 468, 30);
                     c.fill(r, TRACK);
                     let end = c.text(r.x + 12, r.y + 21, 15, false, MID, label);
@@ -974,7 +1042,7 @@ impl Ui {
             if y + step > bottom + 1 {
                 break;
             }
-            let name = c.fit(&ch.name, 128, size, true);
+            let name = c.fit(&ch.short, 128, size, true);
             c.text(8, y + step / 2 + size / 3, size, true, INK, &name);
             let bar = Rect::new(142, y + 2, 330, step - 5);
             if stale || !s.audio_in.open {
@@ -1041,6 +1109,30 @@ impl Ui {
             c.text_mid(r, 20, true, if on { BG } else { INK }, &label);
         }
     }
+}
+
+/// The last picture before the machine goes off: it stays on the screen.
+fn going_off(c: &mut Canvas) {
+    c.clear(BG);
+    c.text_mid(Rect::new(0, 118, W, 40), 26, true, INK, "Switching off");
+    c.text_mid(Rect::new(0, 164, W, 30), 16, false, MID, "Wait 15 seconds before you unplug it.");
+}
+
+/// Has the system switch the machine off. It ends the recorder the normal
+/// way, so its files are finished first. The answer comes when that has
+/// begun, or cannot. `pi-display.sh gui on` gives the right to do it.
+#[cfg(target_os = "linux")]
+fn switch_off() -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let done = std::process::Command::new("systemctl").args(["--no-ask-password", "poweroff"]).output();
+        let _ = tx.send(match done {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("systemctl failed").into()),
+            Err(e) => Err(format!("systemctl: {e}")),
+        });
+    });
+    rx
 }
 
 /// A button that does not work now.
@@ -1143,7 +1235,7 @@ fn alerts(s: &Snapshot) -> Vec<Alert> {
 }
 
 /// The lines of the info page, at most eight.
-fn info_rows(info: &Info, web: Option<SocketAddr>, s: &Snapshot) -> Vec<(String, String)> {
+fn info_rows(info: &Info, web: Option<&WebAt>, s: &Snapshot) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut add = |label: &str, value: String| out.push((label.into(), value));
     for (name, ip) in info.nets.iter().take(2) {
@@ -1152,16 +1244,19 @@ fn info_rows(info: &Info, web: Option<SocketAddr>, s: &Snapshot) -> Vec<(String,
     if info.nets.is_empty() {
         add("IP address", "no network".into());
     }
-    match (web, info.nets.first()) {
+    match (web.map(|w| w.addr), info.nets.first()) {
         (None, _) => add("Web GUI", "off".into()),
         (Some(at), _) if at.ip().is_loopback() => add("Web GUI", "on this machine only".into()),
         (Some(at), Some((_, ip))) if at.ip().is_unspecified() => add("Web GUI", format!("http://{ip}:{}", at.port())),
         (Some(at), None) if at.ip().is_unspecified() => add("Web GUI", format!("port {}", at.port())),
         (Some(at), _) => add("Web GUI", format!("http://{at}")),
     }
+    if let Some(w) = web {
+        add("Web GUI PIN", w.pin.clone());
+    }
     let unknown = || "–".to_string();
-    add("Processor", info.cpu_pct.map_or_else(unknown, |p| format!("{p}%")));
-    add("Temperature", info.temp_c.map_or_else(unknown, |t| format!("{t} °C")));
+    let busy = info.cpu_pct.map_or_else(unknown, |p| format!("{p}%"));
+    add("Processor", info.temp_c.map_or(busy.clone(), |t| format!("{busy}, {t} °C")));
     let gb = |kb: u64| kb as f64 / 1024.0 / 1024.0;
     let memory = info.mem_kb.map(|(used, all)| format!("{:.1} of {:.1} GB used", gb(used), gb(all)));
     add("Memory", memory.unwrap_or_else(unknown));
@@ -1188,13 +1283,14 @@ fn item_name(item: Item) -> &'static str {
         Item::Rate => "Frame rate",
         Item::Touch => "Calibrate touch",
         Item::Info => "Info",
+        Item::Off => "Switch off",
     }
 }
 
 fn menu_row(item: Item, s: &Snapshot) -> Row {
     let value = match item {
         Item::Slate => take_label(s.settings.as_ref().and_then(|x| x.scene.as_deref()), s.next_take),
-        Item::Touch | Item::Info => String::new(),
+        Item::Touch | Item::Info | Item::Off => String::new(),
         _ => choices(item, s).into_iter().find(|r| r.current).map(|r| r.label).unwrap_or_default(),
     };
     Row { label: item_name(item).into(), value, current: false }
@@ -1242,7 +1338,7 @@ fn choices(item: Item, s: &Snapshot) -> Vec<Row> {
         Item::LowCut | Item::NoiseCancel => dji_setting(item, s)
             .map(|x| x.choices.iter().map(|c| plain(c.1, c.0 == x.value)).collect())
             .unwrap_or_default(),
-        Item::Slate | Item::Touch | Item::Info => Vec::new(),
+        Item::Slate | Item::Touch | Item::Info | Item::Off => Vec::new(),
     }
 }
 
@@ -1273,7 +1369,7 @@ fn choose(item: Item, i: usize, s: &Snapshot) -> Option<Settings> {
         },
         Item::Ble => set.ble = i == 1,
         Item::Rate => set.fps = RATES.get(i)?.to_string(),
-        Item::LowCut | Item::NoiseCancel | Item::Slate | Item::Touch | Item::Info => return None,
+        Item::LowCut | Item::NoiseCancel | Item::Slate | Item::Touch | Item::Info | Item::Off => return None,
     }
     Some(set.tidy())
 }

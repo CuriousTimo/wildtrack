@@ -141,6 +141,11 @@ struct Cli {
 enum Cmd {
     /// List audio inputs and DJI receivers.
     Devices,
+    /// The touch screen's picture while the system starts, until the
+    /// recorder takes over (started by scripts/pi-display.sh).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Splash,
     /// Capture from an audio input and report levels, rate and dropouts each second.
     Capture {
         /// Part of the input device name (see `wildtrack devices`); default input if omitted.
@@ -229,6 +234,8 @@ fn main() -> ExitCode {
         Some(Cmd::Ltc { file, channel, frames }) => ltc_file::analyze(&file, channel)
             .map(|report| ltc_file::print(&report, &file, frames))
             .map_err(|e| format!("{}: {e}", file.display()).into()),
+        #[cfg(target_os = "linux")]
+        Some(Cmd::Splash) => panel::splash().map(|()| true).map_err(Into::into),
         None => record(cli),
     };
     match result {
@@ -264,6 +271,7 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
     };
     // The web GUI is a help, not a condition: without it the recorder still runs.
     let mut footer = None;
+    let shown_pin = web_pin.as_ref().map(|(_, pin)| pin.clone());
     let _web = web_pin.and_then(|(addr, pin)| match web::Web::start(addr, pin.clone(), engine.remote()) {
         Ok(web) => {
             let at = web.addr();
@@ -287,15 +295,14 @@ fn record(cli: Cli) -> Result<bool, Box<dyn Error>> {
         }
     });
     // Neither is the touch screen.
-    let _panel = with_panel.then(|| panel::Panel::start(engine.remote(), _web.as_ref().map(web::Web::addr))).and_then(
-        |started| match started {
-            Ok(panel) => Some(panel),
-            Err(e) => {
-                engine.remote().note(Level::Warn, format!("No touch screen ({e})"));
-                None
-            }
-        },
-    );
+    let web_at = _web.as_ref().zip(shown_pin).map(|(web, pin)| panel::WebAt { addr: web.addr(), pin });
+    let _panel = with_panel.then(|| panel::Panel::start(engine.remote(), web_at)).and_then(|started| match started {
+        Ok(panel) => Some(panel),
+        Err(e) => {
+            engine.remote().note(Level::Warn, format!("No touch screen ({e})"));
+            None
+        }
+    });
     if headless {
         // Stderr goes to the service's journal; the PIN stays out of it.
         let web = footer.as_deref().map_or("no web GUI", |f| f.split(" PIN").next().unwrap_or(f));

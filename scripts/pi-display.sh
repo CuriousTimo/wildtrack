@@ -164,24 +164,65 @@ remove() {
 
 # Wildtrack draws on the framebuffer itself, and the kernel's text console
 # must let go of it. Only root can arrange that, and only once the screen's
-# driver is there: a small service of its own does it at every boot.
+# driver is there: a small service of its own does it early at every boot.
+# Another one then shows the boot screen until the recorder runs.
 CONSOLE_UNIT=/etc/systemd/system/wildtrack-display.service
+SPLASH_UNIT=/etc/systemd/system/wildtrack-splash.service
 DEFAULTS=/etc/default/wildtrack
+POWER_RULE=/etc/polkit-1/rules.d/50-wildtrack-power.rules
+
+# Lets the user the recorder runs as switch the machine off, for "Switch off"
+# on the screen. Nothing else: no root, no other rights.
+power_rule() {
+    cat <<EOF
+// Written by Wildtrack's pi-display.sh
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions") &&
+        subject.user == "$1") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+}
 
 console_unit() {
     cat <<'EOF'
 [Unit]
 Description=Free the SPI touch screen from the text console for Wildtrack
+# Early, next to everything else: nothing waits for it.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=90
-ExecStart=/bin/sh -c 'for i in $$(seq 60); do if grep -qs fb_ili9486 /sys/class/graphics/fb*/name; then sleep 1; for v in /sys/class/vtconsole/vtcon*; do if grep -q "frame buffer" $$v/name; then echo 0 >$$v/bind; fi; done; exit 0; fi; sleep 1; done; echo "no fb_ili9486 screen"; exit 1'
-ExecStop=/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do if grep -q "frame buffer" $$v/name; then echo 1 >$$v/bind; fi; done'
+ExecStart=/bin/sh -c 'i=0; while [ $$i -lt 1500 ]; do if grep -qs fb_ili9486 /sys/class/graphics/fb*/name; then for v in /sys/class/vtconsole/vtcon*; do read -r n <$$v/name; read -r b <$$v/bind; case "$$n $$b" in *"frame buffer"*1) echo 0 >$$v/bind; exit 0;; esac; done; fi; i=$$((i+1)); sleep 0.04; done; echo "no text console on a fb_ili9486 screen"; exit 1'
+ExecStop=/bin/sh -c 'if [ "$$(systemctl is-system-running)" = stopping ]; then exit 0; fi; for v in /sys/class/vtconsole/vtcon*; do if grep -q "frame buffer" $$v/name; then echo 1 >$$v/bind; fi; done'
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
+EOF
+}
+
+# $1: user, $2: the wildtrack binary
+splash_unit() {
+    cat <<EOF
+[Unit]
+Description=Wildtrack boot screen
+DefaultDependencies=no
+After=wildtrack-display.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+User=$1
+ExecStart=$2 splash
+
+[Install]
+WantedBy=sysinit.target
 EOF
 }
 
@@ -193,16 +234,29 @@ gui() {
     sed -i -E '/^WILDTRACK_ARGS=/{s/ ?--panel//;s/=" /="/}' "$DEFAULTS"
     if [[ "$1" == on ]]; then
         sed -i -E '/^WILDTRACK_ARGS=/{s/"$/ --panel"/;s/=" /="/}' "$DEFAULTS"
+        local user bin
+        bin="$(systemctl cat wildtrack.service | sed -n 's/^ExecStart=\([^ ]*\) .*/\1/p')"
+        [[ -x "$bin" ]] || die "wildtrack.service has no program"
+        user="$(systemctl show -p User --value wildtrack.service)"
+        [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "wildtrack.service has no user"
+        if [[ -d "${POWER_RULE%/*}" ]]; then
+            power_rule "$user" >"$POWER_RULE"
+            chmod 644 "$POWER_RULE"
+        else
+            echo "No polkit here: \"Switch off\" on the screen will not work."
+        fi
         console_unit >"$CONSOLE_UNIT"
+        splash_unit "$user" "$bin" >"$SPLASH_UNIT"
         systemctl daemon-reload
-        systemctl enable wildtrack-display.service
+        # `reenable`: an earlier version hung it on another target.
+        systemctl reenable wildtrack-display.service wildtrack-splash.service
         systemctl restart wildtrack-display.service
         systemctl restart wildtrack.service
         echo "Wildtrack is on the touch screen. The first touch starts the calibration."
     else
         systemctl restart wildtrack.service
-        systemctl disable --now wildtrack-display.service 2>/dev/null || true
-        rm -f "$CONSOLE_UNIT"
+        systemctl disable --now wildtrack-splash.service wildtrack-display.service 2>/dev/null || true
+        rm -f "$CONSOLE_UNIT" "$SPLASH_UNIT" "$POWER_RULE"
         systemctl daemon-reload
         echo "The text console is back on the screen."
     fi

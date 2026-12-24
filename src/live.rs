@@ -597,7 +597,8 @@ impl Live {
             .map(|(r, &i)| {
                 let tx = snap.dji.tx.get(i).filter(|t| snap.dji.connected && t.link);
                 let name = channel_name(settings, audio.cap.as_ref(), i);
-                row(tx.map_or(name.clone(), |t| format!("{name} {}", t.name)), r)
+                let short = tx.map_or(name.clone(), |t| short_name(i, &t.name));
+                ChannelMeter { short, ..row(tx.map_or(name.clone(), |t| format!("{name} {}", t.name)), r) }
             })
             .collect();
         if let Some(slot) = ltc_slot.as_ref() {
@@ -1138,8 +1139,15 @@ fn channel_name(settings: &Settings, cap: Option<&Capture>, i: usize) -> String 
     }
 }
 
+/// A wireless microphone on a small screen: "1 Mic Mini". The number comes
+/// first, as "Mic Mini 2" is a model.
+pub fn short_name(i: usize, product: &str) -> String {
+    format!("{} {}", i + 1, product.strip_prefix("DJI ").unwrap_or(product))
+}
+
 fn row(name: String, r: Reading) -> ChannelMeter {
     ChannelMeter {
+        short: name.clone(),
         name,
         rms_db: r.rms_db,
         peak_db: r.peak_db,
@@ -1800,6 +1808,13 @@ mod tests {
         assert!(!events.iter().any(|e| e.contains("lost") || e.contains("holes")), "no audio lost");
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microphones_have_short_names() {
+        assert_eq!(short_name(0, "DJI Mic Mini"), "1 Mic Mini");
+        assert_eq!(short_name(1, "DJI Mic Mini 2"), "2 Mic Mini 2");
+        assert_eq!(short_name(1, "TX2"), "2 TX2");
     }
 
     #[test]

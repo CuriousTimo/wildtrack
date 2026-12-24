@@ -129,8 +129,10 @@ sudo ./pi-display.sh gui on                   # Wildtrack on the screen, now and
 ![The touch screen: standby, recording, setup, scene and take](img/touch-screen.png)
 
 - It shows only what is needed on set: the state and take, the timecode, a level per mic, and a yellow bar when something is wrong. Files, events and device details are in the web GUI.
-- **REC** starts with a tap, **STOP** needs a one-second hold. **SETUP** (not during a take) has scene and take, the inputs, low cut and noise cancelling of the DJI mics, BLE timecode, the frame rate, and an info page with the IP address, the web GUI's address, processor, temperature, memory and recording time left.
+- **REC** starts with a tap, **STOP** needs a one-second hold. **SETUP** (not during a take) has scene and take, the inputs, low cut and noise cancelling of the DJI mics, BLE timecode, the frame rate, and an info page with the IP address, the web GUI's address and PIN, processor, temperature, memory and recording time left.
 - The first touch starts the calibration: touch four crosses. It is kept in `~/.config/wildtrack/touch.toml`. If the touch is ever so far off that no button works, hold any spot for 8 seconds in standby to calibrate again.
+- While the Pi starts, the screen stays blank until its driver is there (about 11 seconds), then shows a boot screen until Wildtrack runs. How far it is, is estimated from the previous start.
+- **Switch off** (SETUP, second page; hold for a second) shuts the Pi down properly. Wait 15 seconds before you unplug it. `gui on` gives the recorder's user the right to do that, and only that; run it again after updating from a version without this button.
 - Movement not smooth? `install --speed 20` and a reboot raises the SPI clock (32 was too fast for the screen this was tried on; give `--rotate` again too if you used it). If the picture then shows wrong colours, stripes or stays white, go back with `install --speed 16`.
 - Red looks blue? The overlay was installed by an older `pi-display.sh`: copy the new one over, run `install` again and reboot.
 - `gui off` gives the screen back to the text console, `remove` turns it off. Upside down? `install --rotate 270`, reboot, and calibrate again.

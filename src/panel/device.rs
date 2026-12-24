@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Raw;
 use super::gfx::Color;
@@ -31,13 +31,34 @@ pub struct Screen {
     stride: usize,
     map: *mut u8,
     len: usize,
+    /// Kept open: it holds the lock that says whose the screen is.
+    file: File,
     /// What the framebuffer holds, so only changed rows are written: the
     /// driver sends those over SPI, and a whole screen takes 0.15 s.
     shown: Vec<u16>,
 }
 
+/// Who draws. The boot screen makes way for the recorder: it has the lock
+/// only while it draws, the recorder for as long as it runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Recorder,
+    BootScreen,
+}
+
+/// The recorder waits this long for the boot screen's last picture, and then
+/// draws anyway.
+const LOCK_WITHIN: Duration = Duration::from_millis(500);
+
+fn lock(file: &File) -> bool {
+    // SAFETY: a plain call on a descriptor that is open.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
 impl Screen {
-    pub fn open() -> io::Result<Self> {
+    /// Opens and clears the screen. For the boot screen `WouldBlock` means
+    /// that the recorder has it.
+    pub fn open(owner: Owner) -> io::Result<Self> {
         let class = "/sys/class/graphics";
         let dev = find(class, "fb", "name", FB_DRIVER).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no 3.5\" SPI screen (see scripts/pi-display.sh)")
@@ -52,6 +73,16 @@ impl Screen {
             return Err(bad("format"));
         }
         let file = OpenOptions::new().read(true).write(true).open(format!("/dev/{dev}"))?;
+        let since = Instant::now();
+        while !lock(&file) {
+            if owner == Owner::BootScreen {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if since.elapsed() >= LOCK_WITHIN {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let len = stride * h as usize;
         // SAFETY: a fresh shared mapping of the framebuffer; the result is
         // checked, and unmapped once, in `drop`.
@@ -68,12 +99,23 @@ impl Screen {
         if map == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let mut screen = Self { w, h, stride, map: map.cast(), len, shown: vec![0; (w * h) as usize] };
+        let mut screen = Self { w, h, stride, map: map.cast(), len, file, shown: vec![0; (w * h) as usize] };
         // Start from a known picture.
         for y in 0..h as usize {
             screen.write_row(y);
         }
         Ok(screen)
+    }
+
+    /// Between two pictures of the boot screen: lets the recorder take over.
+    pub fn release(&self) {
+        // SAFETY: a plain call on a descriptor that is open.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+
+    /// Takes the screen again; `false` when the recorder has it now.
+    pub fn regain(&self) -> bool {
+        lock(&self.file)
     }
 
     fn write_row(&mut self, y: usize) {

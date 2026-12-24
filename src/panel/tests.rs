@@ -86,8 +86,8 @@ fn the_info_page_tells_how_to_reach_the_recorder() {
     tap(&mut ui, &s, row_rect(2), now);
     assert!(matches!(ui.page, Page::Info));
     let web = |info: &Info, at: &str| {
-        let rows = info_rows(info, Some(at.parse().unwrap()), &s);
-        assert!(rows.len() <= 8);
+        let rows = info_rows(info, Some(&WebAt { addr: at.parse().unwrap(), pin: "2468".into() }), &s);
+        assert!(rows.len() <= 8 && rows.contains(&("Web GUI PIN".into(), "2468".into())));
         rows.into_iter().find(|r| r.0 == "Web GUI").unwrap().1
     };
     let mut info = Info::default();
@@ -100,6 +100,31 @@ fn the_info_page_tells_how_to_reach_the_recorder() {
     assert_eq!(web(&info, "127.0.0.1:8080"), "on this machine only");
     tap(&mut ui, &s, BACK, now);
     assert!(matches!(ui.page, Page::Menu(0)));
+}
+
+#[test]
+fn only_a_hold_switches_the_machine_off() {
+    let (mut ui, now, s) = (Ui::new(true), Instant::now(), snap());
+    let open = |ui: &mut Ui| {
+        ui.page = Page::Main;
+        tap(ui, &s, SETUP, now);
+        tap(ui, &s, SAVE, now); // more
+        tap(ui, &s, row_rect(3), now);
+        assert!(matches!(ui.page, Page::Off));
+    };
+    open(&mut ui);
+    tap(&mut ui, &s, OFF, now);
+    assert_eq!(ui.power, Power::On, "a tap does not");
+    // A take that starts meanwhile, from another screen, goes first.
+    ui.touch(Event::Down(mid(OFF)), &s, false, now);
+    ui.tick(&recording(1), false, now + HOLD);
+    assert_eq!(ui.power, Power::On);
+    open(&mut ui);
+    ui.touch(Event::Down(mid(OFF)), &s, false, now);
+    ui.tick(&s, false, now + HOLD / 2);
+    assert_eq!(ui.power, Power::On);
+    ui.tick(&s, false, now + HOLD);
+    assert_eq!(ui.power, Power::OffAsked);
 }
 
 #[test]
@@ -211,6 +236,7 @@ fn buttons_do_not_overlap_and_stay_on_the_screen() {
         Page::Menu(0),
         Page::Menu(6),
         Page::Info,
+        Page::Off,
         Page::Pick(Item::Rate, 0),
         Page::Pick(Item::Rate, 6),
         Page::Slate { scene: String::new(), take: None },
@@ -302,7 +328,7 @@ fn panel_pictures() {
     set.labels.inputs.insert("Jack".into(), "Baseboard Audio Jack".into());
     set.scene = Some("12A".into());
     for (i, ch) in s.channels.iter_mut().enumerate() {
-        ch.name = format!("DJI Wireless USBC {}", i + 1);
+        ch.short = crate::live::short_name(i, ["DJI Mic Mini", "DJI Mic Mini 2", "LTC"][i]);
         (ch.rms_db, ch.peak_db, ch.peak_hold_db) =
             [(-24.0, -15.0, -9.0), (-10.0, -4.0, -2.0), (-20.0, -18.0, -18.0)][i];
     }
@@ -318,8 +344,15 @@ fn panel_pictures() {
         out.extend(c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
         std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
     };
+    for (name, done) in [("boot1", 0.1), ("boot2", 0.7)] {
+        let mut c = Canvas::new(W, H);
+        splash::draw(&mut c, done);
+        let mut out = format!("P6 {W} {H} 255\n").into_bytes();
+        out.extend(c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+    }
     let mut ui = Ui::new(true);
-    ui.web = Some("0.0.0.0:8080".parse().unwrap());
+    ui.web = Some(WebAt { addr: "0.0.0.0:8080".parse().unwrap(), pin: "2468".into() });
     ui.info = Info {
         nets: vec![("end1".into(), [192, 168, 1, 20].into())],
         cpu_pct: Some(12),
@@ -338,6 +371,7 @@ fn panel_pictures() {
         ("menu", Page::Menu(0)),
         ("menu2", Page::Menu(6)),
         ("info", Page::Info),
+        ("off", Page::Off),
         ("lowcut", Page::Pick(Item::LowCut, 0)),
         ("input", Page::Pick(Item::Record, 0)),
         ("rate", Page::Pick(Item::Rate, 0)),

@@ -93,6 +93,8 @@ pub enum EndWhy {
 #[derive(Clone, Debug)]
 pub struct ChannelMeter {
     pub name: String,
+    /// For a small screen: "1 Mic Mini".
+    pub short: String,
     pub rms_db: f32,
     pub peak_db: f32,
     pub peak_hold_db: f32,
