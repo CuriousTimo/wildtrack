@@ -458,6 +458,7 @@ async fn session(out: &mut Out<'_>, target: Option<&str>) -> Res<Ended> {
         .properties()
         .await?
         .and_then(|p| p.local_name.or(p.advertisement_name))
+        .map(full_name)
         .unwrap_or_else(|| peripheral.id().to_string());
     out.send(BleUpdate::Device(name.clone()));
     peripheral.connect().await?;
@@ -594,6 +595,14 @@ async fn rssi(p: &Peripheral) -> Option<i16> {
     p.properties().await.ok().flatten().and_then(|pr| pr.rssi)
 }
 
+/// The BLUE first advertises its name cut to 8 characters ("UltraSyn"); the
+/// whole name follows later. Shows, and looks for, the whole name either way.
+fn full_name(name: String) -> String {
+    const BLUE: &str = "UltraSync Blue";
+    let cut = name.len() >= 8 && BLUE.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(&name));
+    if cut { BLUE.to_string() } else { name }
+}
+
 /// Scans for the BLUE: the UltraSync service or name, narrowed by `target`.
 /// The names it sees go to the screens, to choose from.
 async fn find_blue(out: &Out<'_>, adapter: &Adapter, target: Option<&str>) -> Res<Peripheral> {
@@ -605,7 +614,7 @@ async fn find_blue(out: &Out<'_>, adapter: &Adapter, target: Option<&str>) -> Re
     'scan: while Instant::now() < deadline {
         for p in adapter.peripherals().await? {
             let Some(props) = p.properties().await? else { continue };
-            let shown = props.local_name.or(props.advertisement_name).unwrap_or_default();
+            let shown = props.local_name.or(props.advertisement_name).map(full_name).unwrap_or_default();
             let name = shown.to_lowercase();
             if !shown.is_empty() {
                 seen.insert(shown);
@@ -653,6 +662,19 @@ mod tests {
 
     fn layout(text: &str) -> Layout {
         Layout::parse(text).unwrap()
+    }
+
+    #[test]
+    fn completes_the_shortened_name() {
+        for (seen, shown) in [
+            ("UltraSyn", "UltraSync Blue"),
+            ("UltraSync Blue", "UltraSync Blue"),
+            ("Ultra", "Ultra"),
+            ("UltraSync Blue 2", "UltraSync Blue 2"),
+            ("Koptelefoon", "Koptelefoon"),
+        ] {
+            assert_eq!(full_name(seen.into()), shown);
+        }
     }
 
     #[test]

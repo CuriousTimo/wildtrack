@@ -216,7 +216,7 @@ fn status_text(id: &str, s: &dji_device::DeviceStatus) -> String {
     for (i, (tx, raw)) in ui.tx.iter().zip(&s.tx).enumerate() {
         match raw {
             Some(t) => {
-                let battery = tx.battery_pct.map_or("?".into(), |p| format!("{p}%"));
+                let battery = tx.battery_pct.map_or("?".into(), |p| format!("~{p}%"));
                 let charging = if t.charging == Some(true) { " charging" } else { "" };
                 out += &format!("   TX{} {:<14} battery {battery}{charging}\n", i + 1, tx.name);
             }

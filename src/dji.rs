@@ -162,7 +162,8 @@ impl<B: Bus> DjiControl<B> {
     }
 }
 
-/// Battery gauge 1 (full) … 7 (empty) as a percentage.
+/// Battery gauge 1 (full) … 7 (empty) as a percentage. Seven steps is all
+/// the receiver tells, so the screens show it with a "~".
 pub fn battery_pct(gauge: u8) -> u8 {
     let g = gauge.clamp(1, 7);
     ((7 - g) as u32 * 100 / 6) as u8

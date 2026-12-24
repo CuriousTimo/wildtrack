@@ -237,6 +237,19 @@ fn pick_device(devices: &[(String, String)], wanted: &str) -> Option<usize> {
         .or_else(|| by(&|(name, _)| name.contains(wanted)))
 }
 
+/// The `plughw:` twin of a bare `hw:` device: the same card, but ALSA
+/// converts the sample format.
+fn converting_twin(devices: &[(String, String)], id: &str) -> Option<usize> {
+    let twin = format!("plughw:{}", id.strip_prefix("hw:")?);
+    devices.iter().position(|(_, id)| *id == twin)
+}
+
+/// Whether cpal can open the device in at least one sample format. An error
+/// (busy, unplugged) says nothing about formats, so that counts as yes.
+fn has_usable_format(device: &cpal::Device) -> bool {
+    device.supported_input_configs().map_or(true, |mut cs| cs.any(|c| format_rank(c.sample_format()) > 0))
+}
+
 pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
     let host = cpal::default_host();
     let device = match &cfg.device {
@@ -244,8 +257,15 @@ pub fn open(cfg: &CaptureConfig) -> Result<Capture, Box<dyn Error>> {
         Some(wanted) => {
             let mut devices: Vec<cpal::Device> = host.input_devices()?.collect();
             let names: Vec<_> = devices.iter().map(|d| (d.to_string(), device_id(d))).collect();
-            let i = pick_device(&names, wanted)
+            let mut i = pick_device(&names, wanted)
                 .ok_or_else(|| format!("no input device matching \"{wanted}\" (see `wildtrack devices`)"))?;
+            // cpal cannot read packed 24-bit (S24_3LE), the only format of
+            // the DJI receiver: its `hw:` device then has no format at all.
+            if let Some(twin) = converting_twin(&names, &names[i].1)
+                && !has_usable_format(&devices[i])
+            {
+                i = twin;
+            }
             devices.swap_remove(i)
         }
     };
@@ -487,6 +507,16 @@ mod tests {
         assert_eq!(pick_device(&devices, "Wireless"), Some(0));
         assert_eq!(pick_device(&devices, "rk809"), Some(3));
         assert_eq!(pick_device(&devices, "nothing"), None);
+    }
+
+    #[test]
+    fn only_a_bare_hw_device_has_a_converting_twin() {
+        let d = |id: &str| ("Wireless Mic Rx, USB Audio".to_string(), id.to_string());
+        let devices = [d("hw:CARD=Rx,DEV=0"), d("plughw:CARD=Rx,DEV=0"), d("hw:CARD=2,DEV=0")];
+        assert_eq!(converting_twin(&devices, "hw:CARD=Rx,DEV=0"), Some(1));
+        assert_eq!(converting_twin(&devices, "hw:CARD=2,DEV=0"), None);
+        assert_eq!(converting_twin(&devices, "plughw:CARD=Rx,DEV=0"), None);
+        assert_eq!(converting_twin(&devices, "BuiltInMicrophoneDevice"), None);
     }
 
     #[test]

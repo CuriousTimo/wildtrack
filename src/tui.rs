@@ -697,7 +697,7 @@ fn battery(pct: Option<u8>) -> Vec<Span<'static>> {
     vec![
         Span::styled("▮".repeat(full), Style::new().fg(color)),
         Span::styled("▯".repeat(5 - full), dim()),
-        Span::raw(format!(" {pct:>3}%")),
+        Span::raw(format!("{:>4}%", format!("~{pct}"))),
     ]
 }
 

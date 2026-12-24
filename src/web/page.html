@@ -529,7 +529,7 @@ function alertList() {
   else if (m.lock === "Freewheel") add("tc", "Timecode is freewheeling", "No source connected. It drifts until LTC or BLE is back.");
   else if (S.ltc.lock !== "Locked" && ltcOn()) add("tc", "LTC lost", `Timecode now comes from ${m.name}${m.device ? ` (${m.device})` : ""}.`);
   if (S.fps_mismatch && S.settings) L.push({ key: "fps", t: `LTC runs at ${fpsLabel(S.fps_mismatch)} fps`, d: `The project is set to ${fpsLabel(S.settings.fps)} fps.`, act: "use_ltc_fps", actText: `Use ${fpsLabel(S.fps_mismatch)}` });
-  S.dji.tx.forEach((t, i) => { if (t.battery_pct != null && t.battery_pct < 20) add("bat" + i, `${t.name}: battery ${t.battery_pct}%`, "Change it before the next take."); });
+  S.dji.tx.forEach((t, i) => { if (t.battery_pct != null && t.battery_pct < 20) add("bat" + i, `${t.name}: battery about ${t.battery_pct}%`, "Change it before the next take."); });
   return L;
 }
 
@@ -573,7 +573,7 @@ function draw() {
     const input = (label, x) => `<div class="row"><span class="a">${label}${x.open ? ` <small>${esc(((S.settings || {}).labels || {}).inputs?.[x.device] || x.device)}, ${x.sample_rate / 1000} kHz</small>` : ""}</span><span class="b">${x.open ? yes(x.receiving, "Receiving", "No audio") : yes(false, "", "Not open")}</span></div>`;
     let h = input("Audio input", S.audio_in);
     if (d.connected) h += `<div class="row"><span class="a">DJI receiver${d.connected ? ` <small>gain ${d.gain_db == null ? "unknown" : (d.gain_db > 0 ? "+" : "") + d.gain_db + " dB"}</small>` : ""}</span><span class="b">${yes(d.stereo, "Stereo", "Mono mix")}</span></div>`;
-    if (d.connected) d.tx.forEach((t, i) => h += `<div class="row"><span class="a">TX${i + 1} ${esc(t.name)}</span><span class="b">${t.battery_pct == null ? "" : `<span class="bat"><i style="width:${+t.battery_pct}%"></i></span>${+t.battery_pct}% `}${t.link ? "" : yes(false, "", "No radio link")}</span></div>`);
+    if (d.connected) d.tx.forEach((t, i) => h += `<div class="row"><span class="a">TX${i + 1} ${esc(t.name)}</span><span class="b">${t.battery_pct == null ? "" : `<span class="bat"><i style="width:${+t.battery_pct}%"></i></span>~${+t.battery_pct}% `}${t.link ? "" : yes(false, "", "No radio link")}</span></div>`);
     if (S.channels.some(c => c.ltc)) h += input("LTC input", S.mic_in);
     h += `<div class="row"><span class="a">${esc(S.ble.device || "BLE timecode")}<span class="led${S.ble_link.blink ? " on" : ""}" title="LED of the BLUE"></span>${S.ble_link.rssi_dbm != null ? ` <small>${S.ble_link.rssi_dbm} dBm</small>` : ""}</span><span class="b">${yes(S.ble_link.connected, "Connected", "Disconnected")}</span></div>`;
     return h;
