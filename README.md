@@ -9,7 +9,7 @@ Timecode comes in over a wire as **LTC** (from any timecode box, on any audio in
 ## Features
 
 - **Timecode:** LTC decoded live from any input channel, with lock, loss, jumps and freewheel; 23.976/24/25/29.97/29.97 DF/30/48/50/59.94/60 fps, with 23.976 and 29.97 told apart from 24 and 30 by measurement. Or BLE timecode from an UltraSync BLUE ([protocol](docs/ULTRASYNC-BLE.md)).
-- **Files:** polyphonic BWF/RF64, 24-bit integer or 32-bit float. `bext` time reference and description; `iXML` with frame rate, project, scene, take, tape and a name for every track. Files are synced to disk every second, so a power cut leaves a playable file.
+- **Files:** one polyphonic BWF/RF64 per take with every microphone on its own mono track (or a mono file for each), 24-bit integer or 32-bit float. `bext` time reference and description; `iXML` with frame rate, project, scene, take, tape and a name for every track. Files are synced to disk every second, so a power cut leaves a playable file.
 - **Redundant recording** to several drives at once, each with its own writer; one that fails or fills up drops out while the take goes on.
 - **Never on the system disk:** takes go to a microSD card or USB drive only.
 - **Web GUI** for a phone, tablet or laptop: big timecode, meters, REC/STOP/MARK, scene and take, settings, and a file browser with download per take or per day (zip). PIN-protected.
@@ -17,7 +17,7 @@ Timecode comes in over a wire as **LTC** (from any timecode box, on any audio in
 - **Robust:** the recorder never waits for a screen or a browser. A lost input closes the take and recording resumes in a new one; lost audio is replaced by silence of the same length so timecode stays right.
 - **Runs as a system service**, without a screen, from boot.
 - **Touch screen on the recorder** (optional, `--panel`): a 3.5" SPI display with REC, MARK, timecode and levels; see [PI-SETUP](docs/PI-SETUP.md#the-touch-screen-optional).
-- **DJI Mic receivers** (USB-C Mobile Receiver): put into stereo mode automatically, with gain, battery and RF status shown.
+- **DJI Mic receivers** (USB-C Mobile Receiver): put into stereo mode automatically, with gain, battery and RF status shown. Noise cancelling, low cut, clipping control, auto-off, lights and voice tone can be set in the web GUI.
 - Works with any audio input ALSA (Linux) or CoreAudio (macOS) can open.
 
 ## Try it without hardware
@@ -69,8 +69,8 @@ wildtrack --web 192.168.4.1:8080 --web-pin 2468
 |---|---|---|
 | ![Settings](docs/img/web-settings.png) | ![Scene and take](docs/img/web-slate.png) | ![Files](docs/img/web-files.png) |
 
-- **Settings:** frame rate; per audio input a description, which one is recorded and which one carries LTC; channels, LTC channel and buffer size; descriptions of the audio outputs; BLE timecode; destinations, sample format, project and tape. Applied without a restart (not while recording) and saved to the settings file.
-- **Scene and take:** set the scene (e.g. `12A`) and, if needed, the take number. Files are named `12A_T003_20261223_205042.wav`; without a scene, `T003_…`. A take number already recorded today is refused.
+- **Settings:** frame rate; per audio input a description, which one is recorded and which one carries LTC; channels, LTC channel and buffer size; descriptions of the audio outputs; the DJI microphones; BLE timecode; destinations, sample format, one file per take or a mono file per channel, project and tape. Applied without a restart (not while recording) and saved to the settings file.
+- **Scene and take:** set the scene (e.g. `12A`) and, if needed, the take number. Files are named `12A_T003_20261223_205042.wav`; without a scene, `T003_…`. With a mono file per channel the channel number is added: `…_1.wav`, `…_2.wav`. A take number already recorded today is refused.
 - **Files:** every take on every destination, newest first, with start timecode, length and size. Download one take or a whole day as a zip (stored, not compressed, streamed), or delete a take. Deleting is refused while recording.
 - It is **plain HTTP**: use it on the recorder's own wifi only, not on a shared or open network. `scripts/pi-wifi.sh` sets that wifi up: see [docs/PI-SETUP.md](docs/PI-SETUP.md#the-recorders-own-wifi).
 - A browser can never hold up a take: the page only reads what the recorder publishes, a page that cannot keep up is dropped, and at most 8 are open at once. When the link is lost the page says so within 1.5 s and disables its buttons; commands are never queued.
@@ -88,7 +88,7 @@ Settings live in `~/.config/wildtrack/config.toml` (`--config` chooses another f
 wildtrack --audio-device Receiver --ltc-device rk809 --ltc-channel 1 --buffer 128 --rec-dir /media/sd
 ```
 
-This runs the terminal UI on real devices. **`r` records** a take to `<rec-dir>/<date>/`, stamped with the timecode of its first sample. `--format float32` writes 32-bit float. `--ble` adds the UltraSync BLUE as a timecode source. `wildtrack --help` lists every option.
+This runs the terminal UI on real devices. **`r` records** a take to `<rec-dir>/<date>/`, stamped with the timecode of its first sample. `--format float32` writes 32-bit float; `--files mono` writes a mono file for each channel instead of one file with all of them. `--ble` adds the UltraSync BLUE as a timecode source. `wildtrack --help` lists every option.
 
 **Redundant recording:** repeat `--rec-dir` (for example `--rec-dir /media/nvme --rec-dir /media/sd`) and every take is written to all of them at once, each by its own writer thread. A destination that fails or hangs mid-take (card pulled, disk full) drops out with an error in the events; the take goes on on the others, and the UI shows each destination with its free time, or why it cannot be used (`not mounted`, `read-only`, `full`, …). A destination that failed is not used again until a test write to it has succeeded. One that stops taking data for a few seconds shows `REC STALLED` while its audio waits in a queue.
 
@@ -188,6 +188,8 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
   2. It reads and sets the receiver gain (−12 / −6 / 0 / +6 / +12 dB).
   3. It reports battery, charging state and live input level for each TX, through status pushes.
 - The settings stay on the receiver after unplugging. We still check stereo mode on every attach.
+- The receiver stays in stereo too: in its "mono" mode both microphones are mixed.
+- Its other settings (noise cancelling, low cut and so on) are changed on request, not while recording. A change counts once the receiver reports the new value. They are not kept in Wildtrack's settings file.
 - The crate reads the receiver's gain but cannot set it. GM350234's tool shows the Mobile Receiver does accept gain writes; adding that is future work (lavdeck, GPL-3.0, may be a code source).
 - Control goes through the `device` crate from ShadowBitBasher/DJI-Mic-Control (Unlicense, `nusb`); its `PROTOCOL.md` is the reference.
 
@@ -214,7 +216,9 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - Acting as an UltraSync BLUE towards an iPhone app was looked into and dropped (D15 in [docs/DELIVERABLES.md](docs/DELIVERABLES.md)).
 
 ### 4. File format
-- Polyphonic BWF / RF64 via `bwavfile` (MIT, maintained). Filename: `T001_YYYYMMDD_HHMMSS.wav`.
+- BWF / RF64 via `bwavfile` (MIT, maintained).
+- A take is one file with a track per channel: `T001_YYYYMMDD_HHMMSS.wav`.
+- With `--files mono` it is a mono file per channel: `T001_YYYYMMDD_HHMMSS_1.wav`, `…_2.wav`, numbered by the channel of the input. They have the same length and stamp, and an iXML `FILE_SET` that ties them together. One thread per destination writes them; if one fails, the whole destination counts as failed.
 - The take's stamp is the timecode at the moment its first sample arrived. Where it came from (`LTC locked`, `BLE freewheeling, 340 s without signal`, `none, system clock`) is written into the `bext` description and an iXML `NOTE`. Freewheel has no time limit: a stamp that has drifted a frame is more use than none, but REC warns and the UI shows how long the source has been gone.
 - LTC cannot tell 24 from 23.976 (or 30 from 29.97) by its bits; Wildtrack measures the frame spacing in half-second pieces and takes the median of the last few, so samples lost in one piece cannot turn 23.976 into 24. Until the first 1.5 s have been measured the UI shows the rate with a `?`, and a take started in that window logs an error. After a loss or jump the rate measured before it is used until it has been measured again; a take started in that window says so.
 - A source whose input stream stops (unplugged, stalled) goes to FREE and its clock runs on from the last sample that arrived; it never stays locked on its last value.
@@ -222,7 +226,7 @@ The header has a Raspberry Pi **layout** but is not fully Pi-**compatible**. Thi
 - Sample format (`--format`): **`int24`** (default) or **`float32`**. Float keeps peaks above 0 dBFS, but only when the input itself delivers float, as 32-bit float mics and receivers do. The DJI receiver and the RK809 deliver 24-bit integer, so for them float only makes files a third larger. In `int24`, overs are clipped to full scale (never wrapped). The header shows the active format.
 - `bext`: `time_reference` (samples since midnight at 48 kHz), `origination_date`/`origination_time`.
 - `iXML`: frame rate, track names, project/tape metadata.
-- Mono and stereo files are tagged front centre and left/right. Files with three or more channels carry no speaker positions (channel mask 0): they are separate microphones, not a surround mix.
+- Mono files are tagged front centre. Files with more channels, two included, carry no speaker positions (channel mask 0): they are separate microphones, not stereo or a surround mix.
 - The writer fsyncs every second and the chunk sizes are kept current, so a power loss leaves a playable file up to the last second. Files grow past 4 GiB as RF64 (tested with 4.5 GB files, read back by macOS).
 
 ---

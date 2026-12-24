@@ -13,7 +13,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::recorder::SampleFormat;
+use crate::recorder::{SampleFormat, TakeFiles};
 use crate::settings::{Labels, ProjectRate, RATES, Settings};
 use crate::state::Snapshot;
 
@@ -30,6 +30,7 @@ enum Id {
     BleLayout,
     RecDirs,
     Format,
+    Files,
     Project,
     Tape,
     /// Audio output, by its place in `Form::outputs`.
@@ -78,6 +79,7 @@ pub struct Form {
 }
 
 const FORMATS: [&str; 2] = ["int24", "float32"];
+const FILES: [&str; 2] = ["mono", "poly"];
 
 impl Form {
     pub fn new(s: &Settings) -> Self {
@@ -130,6 +132,13 @@ impl Form {
                 s.rec_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
             ),
             f(Id::Format, "Format", "", "24-bit, or 32-bit float for float inputs.", FORMATS[s.format as usize].into()),
+            f(
+                Id::Files,
+                "Files",
+                "",
+                "One file with a track per channel, or a mono file for each.",
+                FILES[s.files as usize].into(),
+            ),
             f(Id::Project, "Project", "none", "Project name, in every take's iXML.", opt(&s.project)),
             f(Id::Tape, "Tape", "the date", "Tape or roll, in every take's iXML.", opt(&s.tape)),
         ];
@@ -157,7 +166,8 @@ impl Form {
         self.sync_ports(&snap.audio_inputs, &snap.audio_outputs);
     }
 
-    /// The ports: those found, then those the form names that are not there.
+    /// The ports: those found, then those with a description that are not
+    /// there. Of these only the chosen ones are shown.
     /// Descriptions typed so far are kept.
     fn sync_ports(&mut self, inputs: &[String], outputs: &[String]) {
         let selected = self.rows().get(self.sel).copied();
@@ -175,10 +185,13 @@ impl Form {
     /// The rows in screen order.
     fn rows(&self) -> Vec<Id> {
         let mut rows = vec![Id::Fps];
-        rows.extend((0..self.inputs.len()).map(Id::Input));
+        let chosen = |p: &Port| p.name == self.rec || self.ltc.as_ref() == Some(&p.name);
+        let shown = |ports: &[Port], i: &usize| ports[*i].present || chosen(&ports[*i]);
+        rows.extend((0..self.inputs.len()).filter(|i| shown(&self.inputs, i)).map(Id::Input));
         rows.extend(self.fields.iter().map(|f| f.id).filter(|&id| id != Id::Fps));
         let at = rows.iter().position(|&id| id == Id::Buffer).map_or(rows.len(), |i| i + 1);
-        rows.splice(at..at, (0..self.outputs.len()).map(Id::Output));
+        let outputs = (0..self.outputs.len()).filter(|&i| self.outputs[i].present);
+        rows.splice(at..at, outputs.map(Id::Output));
         rows
     }
 
@@ -230,6 +243,8 @@ impl Form {
                 KeyCode::Enter => self.editing = Some(self.inputs[i].label.clone()),
                 _ => return self.move_or_apply(key, rows.len()),
             }
+            // An absent port that is no longer chosen has gone from the list.
+            self.sel = self.rows().iter().position(|&r| r == id).unwrap_or(0);
             return Outcome::Stay;
         }
         if let Id::Output(i) = id {
@@ -246,6 +261,7 @@ impl Form {
                 let choices: Vec<String> = match field.id {
                     Id::Fps => RATES.iter().map(|r| r.to_string()).collect(),
                     Id::Format => FORMATS.iter().map(|r| r.to_string()).collect(),
+                    Id::Files => FILES.iter().map(|r| r.to_string()).collect(),
                     Id::Ble => vec!["off".into(), "on".into()],
                     Id::BleDevice => std::iter::once(String::new()).chain(snap.ble_seen.iter().cloned()).collect(),
                     _ => Vec::new(),
@@ -253,7 +269,7 @@ impl Form {
                 field.value = step(&choices, &field.value, forward).unwrap_or_else(|| field.value.clone());
             }
             KeyCode::Enter => match field.id {
-                Id::Fps | Id::Format | Id::Ble => {
+                Id::Fps | Id::Format | Id::Files | Id::Ble => {
                     return self.key(KeyEvent::from(KeyCode::Right), snap);
                 }
                 _ => self.editing = Some(field.value.clone()),
@@ -330,6 +346,7 @@ impl Form {
                 .map(PathBuf::from)
                 .collect(),
             format: if self.value(Id::Format) == "float32" { SampleFormat::Float32 } else { SampleFormat::Int24 },
+            files: if self.value(Id::Files) == "poly" { TakeFiles::Poly } else { TakeFiles::Mono },
             ble: self.value(Id::Ble) == "on",
             ble_device: opt(Id::BleDevice),
             ble_layout: opt(Id::BleLayout),
@@ -369,7 +386,8 @@ impl Form {
             let mark = if selected { "▶ " } else { "  " };
             let label = Style::new().add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
             if let Id::Input(n) | Id::Output(n) = id {
-                lines.push(self.port_line(id, n, mark, label, editing));
+                let first = i == 0 || std::mem::discriminant(&rows[i - 1]) != std::mem::discriminant(&id);
+                lines.push(self.port_line(id, n, first, mark, label, editing));
                 continue;
             }
             let field = self.fields.iter().find(|f| f.id == id).expect("a field");
@@ -382,6 +400,11 @@ impl Form {
                 _ if field.id == Id::Format => {
                     Span::raw(if field.value == "float32" { "32-bit float" } else { "24-bit" })
                 }
+                _ if field.id == Id::Files => Span::raw(if field.value == "poly" {
+                    "one, a mono track per channel"
+                } else {
+                    "one mono file per channel"
+                }),
                 _ => Span::raw(field.value.clone()),
             };
             lines.push(Line::from(vec![Span::raw(mark), Span::styled(format!("{:<13}", field.label), label), value]));
@@ -407,12 +430,20 @@ impl Form {
 
 impl Form {
     /// "(•) [x] name  description": recorded from, LTC, the port.
-    fn port_line(&self, id: Id, n: usize, mark: &'static str, label: Style, editing: bool) -> Line<'static> {
+    fn port_line(
+        &self,
+        id: Id,
+        n: usize,
+        first: bool,
+        mark: &'static str,
+        label: Style,
+        editing: bool,
+    ) -> Line<'static> {
         let (title, port) = match id {
             Id::Input(_) => ("Inputs", &self.inputs[n]),
             _ => ("Outputs", &self.outputs[n]),
         };
-        let mut spans = vec![Span::raw(mark), Span::styled(format!("{:<13}", if n == 0 { title } else { "" }), label)];
+        let mut spans = vec![Span::raw(mark), Span::styled(format!("{:<13}", if first { title } else { "" }), label)];
         if let Id::Input(_) = id {
             let rec = if self.rec == port.name { "(•)" } else { "( )" };
             let ltc = if self.ltc.as_ref() == Some(&port.name) { "[LTC]" } else { "[   ]" };
@@ -625,9 +656,25 @@ mod tests {
         assert_eq!((s.ltc_device.as_deref(), s.ltc_channel), (Some("Onboard"), Some(1)));
         assert_eq!(s.labels.inputs.get("Onboard").map(String::as_str), Some("Headset jack"));
         assert_eq!(s.ltc_source(), "Headset jack");
+        assert_eq!(form.rows().iter().filter(|r| matches!(r, Id::Input(_))).count(), 3, "Gone is not shown any more");
         // LTC off again.
         let s = press(&mut form, &snap, &[KeyCode::Char('l'), KeyCode::Char('a')]).expect("applied");
         assert_eq!((s.ltc_device, s.ltc_channel), (None, None));
+    }
+
+    #[test]
+    fn an_absent_port_is_not_shown_but_keeps_its_description() {
+        let mut snap = crate::state::Source::snapshot(&mut crate::demo::Demo::new()).clone();
+        snap.audio_inputs = vec!["USB".into()];
+        let mut set = Settings::default();
+        set.labels.inputs.insert("Samson".into(), "USB mic".into());
+        set.labels.outputs.insert("Old card".into(), "Speaker".into());
+        let mut form = Form::new(&set);
+        form.sync(&snap);
+        let ports = form.rows().iter().filter(|r| matches!(r, Id::Input(_) | Id::Output(_))).count();
+        assert_eq!(ports, 2, "the default input and USB");
+        let s = press(&mut form, &snap, &[KeyCode::Char('a')]).expect("applied");
+        assert_eq!(s.labels, set.labels);
     }
 
     #[test]

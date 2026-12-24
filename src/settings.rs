@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ble_tc::{self, BleConfig, Layout};
 use crate::capture::CaptureConfig;
-use crate::recorder::SampleFormat;
+use crate::recorder::{SampleFormat, TakeFiles};
 use crate::storage::MOUNT_ROOTS;
 use crate::timecode::FrameRate;
 
@@ -48,6 +48,8 @@ pub struct Settings {
     pub channels: Vec<u8>,
     pub rec_dirs: Vec<PathBuf>,
     pub format: SampleFormat,
+    /// One file with a track per channel, or a mono file for each.
+    pub files: TakeFiles,
     pub ble: bool,
     /// BLE device, part of its name or id; the first UltraSync if unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +100,7 @@ impl Default for Settings {
             channels: Vec::new(),
             rec_dirs: vec![PathBuf::from(DEFAULT_REC_DIR)],
             format: SampleFormat::default(),
+            files: TakeFiles::default(),
             ble: false,
             ble_device: None,
             ble_layout: None,
@@ -336,6 +339,7 @@ mod tests {
         fs::write(&path, "ble = true\n").unwrap();
         let partial = Settings::load(&path).unwrap();
         assert!(partial.ble);
+        assert_eq!(partial.files, TakeFiles::Poly, "one file per take unless asked otherwise");
         assert_eq!(partial.rec_dirs, vec![PathBuf::from(DEFAULT_REC_DIR)]);
 
         fs::write(&path, "bel = true\n").unwrap();

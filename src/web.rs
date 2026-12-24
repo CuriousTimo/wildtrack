@@ -636,6 +636,9 @@ fn command(asked: &wire::In) -> Option<Command> {
         ("configure", _) => asked.settings.clone().map(Command::Configure),
         ("use_ltc_fps", _) => Some(Command::UseLtcFps),
         ("list_devices", _) => Some(Command::ListDevices),
+        ("set_dji", _) => {
+            Some(Command::SetDji { setting: asked.setting.clone()?, value: asked.value.clone()?, tx: asked.tx })
+        }
         ("set_slate", take) => Some(Command::SetSlate { scene: asked.scene.clone(), take }),
         _ => None,
     }

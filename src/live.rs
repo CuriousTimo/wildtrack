@@ -23,7 +23,7 @@ use crate::capture::{self, Capture, CaptureConfig};
 use crate::dji::{self, DjiControl, DjiEvent};
 use crate::ltc::{self, LtcEvent, LtcFrame, LtcInput};
 use crate::meters::{Meter, Reading};
-use crate::recorder::{self, Recorder, SampleFormat, TakeId, TakeInfo, take_label};
+use crate::recorder::{self, Recorder, SampleFormat, TakeFiles, TakeId, TakeInfo, take_label};
 use crate::settings::{self, ProjectRate, Settings};
 use crate::state::{
     BleLink, ChannelMeter, Command, DestState, DestStatus, DjiStatus, EndWhy, Level, MicInStatus, Recording, Reply,
@@ -112,6 +112,8 @@ pub struct Live {
     ltc: Option<LtcState>,
     ble: Option<BleState>,
     dji_rx: mpsc::Receiver<DjiUpdate>,
+    /// Settings to change, for the thread that talks to the receiver.
+    dji_tx: mpsc::Sender<dji::Ask>,
     last_tick: Instant,
     format: SampleFormat,
     take: Option<Take>,
@@ -147,15 +149,26 @@ pub struct Live {
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
         let (tx, dji_rx) = mpsc::channel();
+        let (dji_tx, asks) = mpsc::channel();
         std::thread::Builder::new()
             .name("dji".into())
             .spawn(move || {
                 let mut ctl = DjiControl::usb();
+                let mut before = Vec::new();
                 loop {
-                    if tx.send(ctl.poll(Instant::now())).is_err() {
+                    let (events, statuses) = ctl.poll(Instant::now());
+                    before.extend(events);
+                    if tx.send((std::mem::take(&mut before), statuses)).is_err() {
                         break;
                     }
-                    std::thread::sleep(DJI_POLL);
+                    let next = Instant::now() + DJI_POLL;
+                    loop {
+                        match asks.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                            Ok(ask) => before.extend(ctl.ask(ask, Instant::now())),
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                 }
             })
             .expect("spawn dji thread");
@@ -175,6 +188,7 @@ impl Live {
             ltc: None,
             ble: None,
             dji_rx,
+            dji_tx,
             last_tick: Instant::now(),
             dest_bad: Vec::new(),
             dests: Vec::new(),
@@ -285,6 +299,7 @@ impl Live {
         let ble_clock = (&s.ble_layout, &s.fps) != (&old.ble_layout, &old.fps);
         let fps = s.fps != old.fps;
         let dests = (&s.rec_dirs, s.format) != (&old.rec_dirs, old.format);
+        let files = s.files != old.files;
         let channels = s.channels != old.channels && !inputs;
         let labels = s.labels != old.labels;
         let slate = (&s.scene, &s.project, &s.tape) != (&old.scene, &old.project, &old.tape);
@@ -315,6 +330,15 @@ impl Live {
         if dests {
             changed.push("recording".to_string());
             self.open_dests();
+        }
+        if files {
+            changed.push(
+                match self.settings.files {
+                    TakeFiles::Mono => "a mono file per channel",
+                    TakeFiles::Poly => "one file per take",
+                }
+                .to_string(),
+            );
         }
         if slate {
             changed.push("scene/project/tape".to_string());
@@ -474,7 +498,8 @@ impl Live {
                 let dir = dests[w.dest].dir.display();
                 if !w.open_reported && w.rec.opened() {
                     w.open_reported = true;
-                    snap.push_event(Level::Info, format!("  → {}", w.rec.path.display()));
+                    let folder = w.rec.paths.first().and_then(|p| p.parent()).unwrap_or(&dests[w.dest].dir);
+                    snap.push_event(Level::Info, format!("  → {}/{}", folder.display(), w.rec.names()));
                 }
                 // A card can stall for seconds and recover without loss (the
                 // queue holds the audio), so this is shown, not acted on.
@@ -523,8 +548,7 @@ impl Live {
             let dir = dests[w.dest].dir.display();
             match result {
                 Ok(sum) => {
-                    let file = w.rec.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    snap.push_event(Level::Info, format!("STOP {file}: {} frames on {dir}", sum.frames));
+                    snap.push_event(Level::Info, format!("STOP {}: {} frames on {dir}", w.rec.names(), sum.frames));
                 }
                 Err(e) => {
                     dests[w.dest].distrust();
@@ -551,6 +575,8 @@ impl Live {
                     DjiEvent::StereoIgnored(_) => {
                         (Level::Error, "DJI receiver stays in Mono: set Stereo on the receiver itself".into())
                     }
+                    DjiEvent::Set(what) => (Level::Info, format!("DJI {what}")),
+                    DjiEvent::NotSet { what, error } => (Level::Error, format!("DJI {what} failed: {error}")),
                     DjiEvent::PermissionDenied => {
                         (Level::Error, "DJI receiver: no USB permission (run `wildtrack dji` for the udev rule)".into())
                     }
@@ -636,18 +662,22 @@ impl Live {
         };
 
         let (rate, ch) = audio.cap.as_ref().map_or((48_000, 2), |c| (c.sample_rate, picked.len()));
-        let bytes_per_sec = u64::from(rate) * ch as u64 * self.format.bytes();
+        let one_channel = u64::from(rate) * self.format.bytes();
+        let bytes_per_sec = one_channel * ch as u64;
+        let file_bytes_per_sec = one_channel * u64::from(settings.files.channels_per_file(ch as u16));
         snap.destinations = dests
             .iter()
             .enumerate()
             .map(|(i, d)| {
                 let status = d.status(now);
                 let writer = take.as_ref().and_then(|t| t.writers.iter().find(|w| w.dest == i));
-                // On FAT32 a take ends at 4 GiB, however much room is left.
+                // On FAT32 a file ends at 4 GiB, however much room is left.
                 let limit = status.ok().and_then(|r| r.max_file_bytes);
                 DestStatus {
                     path: d.dir.display().to_string(),
-                    free_secs: status.ok().map(|r| r.free_bytes.min(limit.unwrap_or(u64::MAX)) / bytes_per_sec),
+                    free_secs: status.ok().map(|r| {
+                        (r.free_bytes / bytes_per_sec).min(limit.map_or(u64::MAX, |l| l / file_bytes_per_sec))
+                    }),
                     state: match writer {
                         Some(w) if w.stalled => DestState::Stalled,
                         Some(_) => DestState::Recording,
@@ -802,7 +832,7 @@ impl Live {
             self.snap.push_event(level, text);
         }
         let dji = &self.snap.dji;
-        let track_names = self
+        let mut track_names: Vec<String> = self
             .picked
             .iter()
             .map(|&i| match dji.tx.get(i).filter(|t| dji.connected && t.link) {
@@ -810,8 +840,15 @@ impl Live {
                 None => channel_name(&self.settings, self.audio.cap.as_ref(), i),
             })
             .collect();
+        let track_numbers: Vec<u16> = self.picked.iter().map(|&i| i as u16 + 1).collect();
+        // Two of the same microphone: tell them apart.
+        let same = |name: &String| track_names.iter().filter(|n| *n == name).count() > 1;
+        let double: Vec<bool> = track_names.iter().map(same).collect();
+        for ((name, n), _) in track_names.iter_mut().zip(&track_numbers).zip(double).filter(|(_, double)| *double) {
+            *name = format!("{name} {n}");
+        }
 
-        let format = self.format;
+        let (format, files) = (self.format, self.settings.files);
         let info = TakeInfo {
             take,
             scene: scene.clone(),
@@ -820,10 +857,12 @@ impl Live {
             sample_rate,
             channels,
             format,
+            files,
             time_reference,
             rate,
             stamped_by,
             track_names,
+            track_numbers,
             started,
         };
         // Every destination opens its file on its own thread and takes the
@@ -832,7 +871,8 @@ impl Live {
         // failed destination in the next ticks.
         let mut writers = Vec::new();
         let (mut failed, mut skipped) = (Vec::new(), Vec::new());
-        let bytes_per_sec = u64::from(sample_rate) * u64::from(channels) * format.bytes();
+        let per_file = files.channels_per_file(channels);
+        let file_bytes_per_sec = u64::from(sample_rate) * u64::from(per_file) * format.bytes();
         for (d, dest) in self.dests.iter().enumerate() {
             let dir = dest.dir.display();
             let report = match dest.status(now) {
@@ -844,7 +884,7 @@ impl Live {
                 }
             };
             if let Some(limit) = report.max_file_bytes {
-                let secs = limit / bytes_per_sec;
+                let secs = limit / file_bytes_per_sec;
                 let text = format!("{dir} is FAT32: the take ends there after {}h{:02}m", secs / 3600, secs / 60 % 60);
                 self.snap.push_event(Level::Warn, text);
             }
@@ -866,9 +906,10 @@ impl Live {
         self.snap.push_event(
             Level::Info,
             format!(
-                "REC {} {} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations",
+                "REC {} {}{} at {tc_text}, time_reference {time_reference}, on {n}/{total} destinations",
                 take_label(scene.as_deref(), take),
-                format.label()
+                format.label(),
+                if per_file < channels { format!(", {channels} mono files") } else { String::new() }
             ),
         );
         self.snap.recording = Some(Recording { take, started: Instant::now(), holes: false });
@@ -915,6 +956,18 @@ impl Live {
         let text =
             format!("Next take: {}{}", take_label(scene.as_deref(), next), if set { " (set by hand)" } else { "" });
         self.snap.push_event(Level::Info, text.clone());
+        Ok(Some(text))
+    }
+
+    /// Passes a setting on to the DJI receiver. The answer is that it was
+    /// sent; an event says whether the receiver took it.
+    fn set_dji(&mut self, id: &str, value: String, tx: Option<u8>) -> Reply {
+        if self.take.is_some() || self.resume {
+            return Err("Stop recording first.".into());
+        }
+        let ask = dji_ask(&self.snap.dji, id, value, tx)?;
+        let text = ask.setting.say(&ask.value);
+        self.dji_tx.send(ask).map_err(|_| "The DJI control has stopped.".to_string())?;
         Ok(Some(text))
     }
 
@@ -1038,9 +1091,22 @@ impl Source for Live {
             }
             Command::ListDevices => self.list_inputs(),
             Command::SetSlate { scene, take } => return self.set_slate(scene, take),
+            Command::SetDji { setting, value, tx } => return self.set_dji(&setting, value, tx),
             Command::SimulateFault(_) => {}
         }
         Ok(None)
+    }
+}
+
+/// A change of one of the settings the receiver offers now, or why not.
+pub fn dji_ask(dji: &DjiStatus, id: &str, value: String, tx: Option<u8>) -> Result<dji::Ask, String> {
+    if !dji.connected {
+        return Err("No DJI receiver is connected.".into());
+    }
+    let setting = dji.settings.iter().find(|s| s.id == id && s.tx == tx);
+    match setting.filter(|s| s.choices.iter().any(|c| c.0 == value)) {
+        Some(s) => Ok(dji::Ask { setting: s.clone(), value }),
+        None => Err("The microphones do not offer this now. Are they switched on?".into()),
     }
 }
 
@@ -1089,6 +1155,7 @@ fn disconnected_dji() -> DjiStatus {
         stereo: false,
         gain_db: None,
         tx: std::array::from_fn(|_| TxStatus { name: String::new(), battery_pct: None, link: false }),
+        settings: Vec::new(),
     }
 }
 

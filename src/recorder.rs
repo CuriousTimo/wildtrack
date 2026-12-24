@@ -1,7 +1,7 @@
 //! Broadcast WAV recorder.
 //!
-//! Each take is a polyphonic BWF, 24-bit integer or 32-bit float (RF64 when
-//! it grows past 4 GiB), with a `bext` chunk (`time_reference` = samples since midnight) and an `iXML`
+//! Each take is one polyphonic BWF, or a mono BWF per channel, 24-bit integer
+//! or 32-bit float (RF64 when a file grows past 4 GiB), with a `bext` chunk (`time_reference` = samples since midnight) and an `iXML`
 //! chunk (frame rate, timecode, track names), which DaVinci Resolve uses to
 //! place the clip on the timeline. A writer thread does the disk I/O and
 //! fsyncs every second; chunk sizes are updated on every write, so a power
@@ -58,6 +58,27 @@ impl SampleFormat {
     }
 }
 
+/// How a take with several channels is stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TakeFiles {
+    /// A mono file per channel.
+    Mono,
+    /// One file with a separate track for every channel.
+    #[default]
+    Poly,
+}
+
+impl TakeFiles {
+    /// How many channels each file of a take with `channels` has.
+    pub fn channels_per_file(self, channels: u16) -> u16 {
+        match self {
+            Self::Mono => 1,
+            Self::Poly => channels,
+        }
+    }
+}
+
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// Blocks queued for the writer before new ones are dropped. The engine
 /// writes one or two blocks per 20 ms tick, so this is 5 to 10 s.
@@ -95,6 +116,7 @@ pub struct TakeInfo {
     pub sample_rate: u32,
     pub channels: u16,
     pub format: SampleFormat,
+    pub files: TakeFiles,
     /// Samples since midnight of the first sample.
     pub time_reference: u64,
     /// Timecode rate, `None` when the take was stamped from the system clock.
@@ -102,18 +124,59 @@ pub struct TakeInfo {
     /// Where the stamp came from, e.g. "LTC locked"; kept in the file.
     pub stamped_by: String,
     pub track_names: Vec<String>,
+    /// Each track's channel on the input, from 1; in the names of mono files.
+    pub track_numbers: Vec<u16>,
     pub started: DateTime<Local>,
+}
+
+/// One file of a take.
+struct Part {
+    path: PathBuf,
+    /// The take as this file holds it: a mono file has one track.
+    info: TakeInfo,
+    /// Which channel of the take it holds (from 0); `None` for all.
+    channel: Option<usize>,
+    /// How many files the take has.
+    of: usize,
+}
+
+/// The files of a take. One channel is one plain file either way.
+fn parts(rec_dir: &Path, info: TakeInfo) -> Vec<Part> {
+    let path = |track| take_path(rec_dir, info.scene.as_deref(), info.take, info.started, track);
+    if info.files == TakeFiles::Poly || info.channels == 1 {
+        return vec![Part { path: path(None), channel: None, of: 1, info }];
+    }
+    let of = usize::from(info.channels);
+    (0..of)
+        .map(|i| {
+            let number = info.track_numbers.get(i).copied().unwrap_or(i as u16 + 1);
+            Part {
+                path: path(Some(number)),
+                channel: Some(i),
+                of,
+                info: TakeInfo {
+                    channels: 1,
+                    track_names: info.track_names.get(i).cloned().into_iter().collect(),
+                    track_numbers: vec![number],
+                    ..info.clone()
+                },
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug)]
 pub struct TakeSummary {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
+    /// The length: the same for every file of the take.
     pub frames: u64,
 }
 
+/// Writes one take to one destination, on a thread of its own. The files of
+/// a take live and die together: when one fails, the destination has failed.
 pub struct Recorder {
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
     /// Dropping it tells the writer to finish the file.
     tx: Option<SyncSender<Msg>>,
     handle: Option<JoinHandle<io::Result<TakeSummary>>>,
@@ -146,36 +209,55 @@ pub fn take_label(scene: Option<&str>, take: u32) -> String {
     }
 }
 
-/// `<rec_dir>/<YYYY-MM-DD>/[<scene>_]T<take>_<YYYYMMDD>_<HHMMSS>.wav`
-pub fn take_path(rec_dir: &Path, scene: Option<&str>, take: u32, at: DateTime<Local>) -> PathBuf {
+/// `<rec_dir>/<YYYY-MM-DD>/[<scene>_]T<take>_<YYYYMMDD>_<HHMMSS>[_<track>].wav`
+fn take_path(rec_dir: &Path, scene: Option<&str>, take: u32, at: DateTime<Local>, track: Option<u16>) -> PathBuf {
     let scene = scene.map_or_else(String::new, |s| format!("{s}_"));
+    let track = track.map_or_else(String::new, |n| format!("_{n}"));
     rec_dir
         .join(at.format("%Y-%m-%d").to_string())
-        .join(format!("{scene}T{take:03}_{}.wav", at.format("%Y%m%d_%H%M%S")))
+        .join(format!("{scene}T{take:03}_{}{track}.wav", at.format("%Y%m%d_%H%M%S")))
 }
 
-/// Scene and number of a take, from its file name as [`take_path`] makes it.
-pub fn parse_take_name(name: &str) -> Option<TakeId> {
-    let parts: Vec<&str> = name.strip_suffix(".wav")?.split('_').collect();
-    let (scene, take) = match parts.as_slice() {
-        [take, _, _] => (None, take),
-        [scene, take, _, _] => (Some(scene.to_string()), take),
+/// What a take's file name says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeName {
+    pub id: TakeId,
+    /// The channel, in the name of a mono file.
+    pub track: Option<u16>,
+    /// Date and time, "20261223_100712".
+    pub at: String,
+}
+
+/// Reads a file name as [`take_path`] makes it.
+pub fn parse_take_name(name: &str) -> Option<TakeName> {
+    let mut parts: Vec<&str> = name.strip_suffix(".wav")?.split('_').collect();
+    // The time has six digits, a track at most two.
+    let track = match parts.last()? {
+        last if last.len() <= 2 => Some(last.parse().ok()?),
+        _ => None,
+    };
+    if track.is_some() {
+        parts.pop();
+    }
+    let (scene, take, date, time) = match parts.as_slice() {
+        [take, date, time] => (None, take, date, time),
+        [scene, take, date, time] => (Some(scene.to_string()), take, date, time),
         _ => return None,
     };
-    Some((scene, take.strip_prefix('T')?.parse().ok()?))
+    Some(TakeName { id: (scene, take.strip_prefix('T')?.parse().ok()?), track, at: format!("{date}_{time}") })
 }
 
-/// The takes in today's folder.
+/// The takes in today's folder; one with several files is there as often.
 pub fn takes_today(rec_dir: &Path, today: DateTime<Local>) -> Vec<TakeId> {
     let dir = rec_dir.join(today.format("%Y-%m-%d").to_string());
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries.filter_map(|e| parse_take_name(&e.ok()?.file_name().into_string().ok()?)).collect()
+    entries.filter_map(|e| parse_take_name(&e.ok()?.file_name().into_string().ok()?)).map(|n| n.id).collect()
 }
 
 impl Recorder {
-    /// Starts a writer thread that creates the file and then records. Opening
+    /// Starts a writer thread that creates the files and then records. Opening
     /// happens on that thread because a hung card can block it for good.
     /// Samples can be queued at once; [`Recorder::opened`] and
     /// [`Recorder::failure`] tell how it went.
@@ -184,26 +266,29 @@ impl Recorder {
             let text = format!("cannot record {} channels (1 to {MAX_CHANNELS})", info.channels);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
-        let path = take_path(rec_dir, info.scene.as_deref(), info.take, info.started);
+        let (channels, format) = (usize::from(info.channels), info.format);
+        let parts = parts(rec_dir, info);
+        let paths: Vec<PathBuf> = parts.iter().map(|p| p.path.clone()).collect();
         let (tx, rx) = mpsc::sync_channel(QUEUE_BLOCKS);
         let (report_open, opened) = mpsc::channel();
-        let (dir, thread_path) = (rec_dir.to_path_buf(), path.clone());
+        let dir = rec_dir.to_path_buf();
         let born = Instant::now();
         let beat_ms = Arc::new(AtomicU64::new(0));
         let beat = Beat { born, ms: beat_ms.clone() };
         let handle = std::thread::Builder::new().name("bwf-writer".into()).spawn(move || {
-            let (frames_writer, sync_handle) = open_file(&dir, &thread_path, &info)?;
+            let files = open_files(&dir, &parts)?;
             if report_open.send(()).is_err() {
                 // Given up on in the meantime: leave no empty take behind.
-                drop(frames_writer);
-                fs::remove_file(&thread_path)?;
+                drop(files);
+                parts.iter().try_for_each(|p| fs::remove_file(&p.path))?;
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "opened too late"));
             }
             beat.now();
-            write_loop(rx, frames_writer, sync_handle, usize::from(info.channels), info.format, thread_path, &beat)
+            let frames = write_loop(rx, files, channels, format, &beat)?;
+            Ok(TakeSummary { paths: parts.into_iter().map(|p| p.path).collect(), frames })
         })?;
         Ok(Self {
-            path,
+            paths,
             tx: Some(tx),
             handle: Some(handle),
             dropped: 0,
@@ -217,7 +302,15 @@ impl Recorder {
         })
     }
 
-    /// Whether the file has been created. Never blocks.
+    /// The files' names, for people: "T001_20261223_100712_1.wav, _2.wav".
+    pub fn names(&self) -> String {
+        let name = |p: &PathBuf| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let mut names = self.paths.iter().map(name);
+        let first = names.next().unwrap_or_default();
+        names.fold(first, |all, n| format!("{all}, {}", n.rfind('_').map_or("", |i| &n[i..])))
+    }
+
+    /// Whether the files have been created. Never blocks.
     pub fn opened(&mut self) -> bool {
         self.is_open = self.is_open || self.opened.try_recv().is_ok();
         self.is_open
@@ -361,8 +454,53 @@ impl Drop for Recorder {
     }
 }
 
-/// Creates the file and writes its metadata.
-fn open_file(rec_dir: &Path, path: &Path, info: &TakeInfo) -> io::Result<(bwavfile::AudioFrameWriter<File>, File)> {
+/// An open file of a take.
+struct OpenFile {
+    frames: bwavfile::AudioFrameWriter<File>,
+    /// The same file, to sync it.
+    sync: File,
+    /// See [`Part::channel`].
+    channel: Option<usize>,
+}
+
+impl OpenFile {
+    /// Writes this file's part of a block; `one` is scratch space.
+    fn write(&mut self, block: &[f32], channels: usize, one: &mut Vec<f32>) -> io::Result<()> {
+        let part = match self.channel {
+            None => block,
+            Some(ch) => {
+                one.clear();
+                one.extend(block.iter().skip(ch).step_by(channels));
+                &one[..]
+            }
+        };
+        self.frames.write_frames(part).map_err(to_io)?;
+        Ok(())
+    }
+}
+
+/// Creates every file of a take, or none.
+fn open_files(rec_dir: &Path, parts: &[Part]) -> io::Result<Vec<OpenFile>> {
+    let mut files = Vec::new();
+    for part in parts {
+        match open_file(rec_dir, part) {
+            Ok(file) => files.push(file),
+            Err(e) => {
+                let made = files.len();
+                drop(files);
+                for p in &parts[..made] {
+                    let _ = fs::remove_file(&p.path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Creates a file and writes its metadata.
+fn open_file(rec_dir: &Path, part: &Part) -> io::Result<OpenFile> {
+    let (path, info) = (part.path.as_path(), &part.info);
     // The card may have gone since the last check.
     storage::ensure_mounted(rec_dir).map_err(io::Error::other)?;
     if let Some(dir) = path.parent() {
@@ -372,9 +510,9 @@ fn open_file(rec_dir: &Path, path: &Path, info: &TakeInfo) -> io::Result<(bwavfi
     let headers = || {
         let sync_handle = file.try_clone()?;
         let mut writer = WaveWriter::new(file, wave_fmt(info)).map_err(to_io)?;
-        writer.write_broadcast_metadata(&bext(info)).map_err(to_io)?;
-        writer.write_ixml(ixml(info).as_bytes()).map_err(to_io)?;
-        Ok((writer.audio_frame_writer().map_err(to_io)?, sync_handle))
+        writer.write_broadcast_metadata(&bext(part)).map_err(to_io)?;
+        writer.write_ixml(ixml(part).as_bytes()).map_err(to_io)?;
+        Ok(OpenFile { frames: writer.audio_frame_writer().map_err(to_io)?, sync: sync_handle, channel: part.channel })
     };
     headers().inspect_err(|_| {
         // Leave no stub of a take behind (it would also use up the number).
@@ -395,18 +533,17 @@ impl Beat {
     }
 }
 
+/// Writes what arrives until the take ends; how many frames that was.
 fn write_loop(
     rx: Receiver<Msg>,
-    mut frames_writer: bwavfile::AudioFrameWriter<File>,
-    sync_handle: File,
+    mut files: Vec<OpenFile>,
     channels: usize,
     format: SampleFormat,
-    path: PathBuf,
     beat: &Beat,
-) -> io::Result<TakeSummary> {
+) -> io::Result<u64> {
     let mut frames = 0u64;
     let mut last_sync = Instant::now();
-    let mut zeros = Vec::new();
+    let (mut zeros, mut one) = (Vec::new(), Vec::new());
     loop {
         match rx.recv_timeout(SYNC_EVERY) {
             Ok(Msg::Silence(samples)) => {
@@ -414,7 +551,7 @@ fn write_loop(
                 let mut left = samples as usize / channels;
                 while left > 0 {
                     let n = left.min(SILENCE_FRAMES);
-                    frames_writer.write_frames(&zeros[..n * channels]).map_err(to_io)?;
+                    files.iter_mut().try_for_each(|f| f.write(&zeros[..n * channels], channels, &mut one))?;
                     frames += n as u64;
                     left -= n;
                     beat.now();
@@ -426,7 +563,7 @@ fn write_loop(
                     // scale, and even +1.0 is one step past the largest 24-bit value.
                     block.iter_mut().for_each(|s| *s = s.clamp(-1.0, INT24_MAX));
                 }
-                frames_writer.write_frames(&block).map_err(to_io)?;
+                files.iter_mut().try_for_each(|f| f.write(&block, channels, &mut one))?;
                 frames += (block.len() / channels) as u64;
             }
             // Everything queued has been written by now.
@@ -434,16 +571,22 @@ fn write_loop(
             Err(RecvTimeoutError::Timeout) => {}
         }
         if last_sync.elapsed() >= SYNC_EVERY {
-            note_rf64_frames(&sync_handle, frames)?;
-            sync_handle.sync_data()?;
+            for f in &files {
+                note_rf64_frames(&f.sync, frames)?;
+                f.sync.sync_data()?;
+                beat.now();
+            }
             last_sync = Instant::now();
         }
         beat.now();
     }
-    frames_writer.end().map_err(to_io)?;
-    note_rf64_frames(&sync_handle, frames)?;
-    sync_handle.sync_all()?;
-    Ok(TakeSummary { path, frames })
+    for f in files {
+        f.frames.end().map_err(to_io)?;
+        note_rf64_frames(&f.sync, frames)?;
+        f.sync.sync_all()?;
+        beat.now();
+    }
+    Ok(frames)
 }
 
 /// Past 4 GiB the file is RF64, whose `ds64` chunk also holds the number of
@@ -470,18 +613,17 @@ fn note_rf64_frames(_file: &File, _frames: u64) -> io::Result<()> {
 /// The `fmt` chunk. Float is always written as WAVE_FORMAT_EXTENSIBLE: a
 /// plain float tag needs extra fields that bwavfile does not write.
 ///
-/// Three or more channels are separate microphones, not a surround bed, so
-/// they get no speaker positions (mask 0). bwavfile's own constructor counts
+/// Several channels are separate microphones, not stereo or a surround bed,
+/// so they get no speaker positions (mask 0), which needs the same tag. bwavfile's own constructor counts
 /// the channels by that mask, hence the chunk is filled in by hand.
 fn wave_fmt(info: &TakeInfo) -> WaveFmt {
     let (bits, n) = (info.format.bits(), info.channels);
     let float = info.format == SampleFormat::Float32;
     let mask = match n {
         1 => 0x4, // front centre
-        2 => 0x3, // front left and right
         _ => 0,
     };
-    if !float && n <= 2 {
+    if !float && n == 1 {
         return WaveFmt::new_pcm_multichannel(info.sample_rate, bits, mask);
     }
     let bytes = bits / 8;
@@ -508,14 +650,21 @@ fn to_io(e: bwavfile::Error) -> io::Error {
     }
 }
 
-fn bext(info: &TakeInfo) -> Bext {
+/// The same for every file of a take.
+fn take_reference(info: &TakeInfo) -> String {
+    format!("WT{}{:03}", info.started.format("%Y%m%d%H%M%S"), info.take)
+}
+
+fn bext(part: &Part) -> Bext {
+    let info = &part.info;
+    let track = part.channel.and(info.track_numbers.first()).map_or_else(String::new, |n| format!("_{n}"));
     Bext {
         description: match &info.scene {
             Some(scene) => format!("Scene {scene} take {}, timecode: {}", info.take, info.stamped_by),
             None => format!("Take {}, timecode: {}", info.take, info.stamped_by),
         },
         originator: "Wildtrack".into(),
-        originator_reference: format!("WT{}{:03}", info.started.format("%Y%m%d%H%M%S"), info.take),
+        originator_reference: format!("{}{track}", take_reference(info)),
         origination_date: info.started.format("%Y-%m-%d").to_string(),
         origination_time: info.started.format("%H:%M:%S").to_string(),
         time_reference: info.time_reference,
@@ -538,7 +687,7 @@ fn bext(info: &TakeInfo) -> Bext {
 fn mode(channels: u16) -> &'static str {
     match channels {
         1 => "mono",
-        2 => "stereo",
+        2 => "dual-mono",
         _ => "multitrack",
     }
 }
@@ -547,7 +696,8 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn ixml(info: &TakeInfo) -> String {
+fn ixml(part: &Part) -> String {
+    let info = &part.info;
     // Without a timecode source there is no frame rate to claim.
     let rate = info.rate.map_or_else(String::new, |(r, drop)| {
         let (rate, flag) = (format!("{}/{}", r.num, r.den), if drop { "DF" } else { "NDF" });
@@ -568,12 +718,22 @@ fn ixml(info: &TakeInfo) -> String {
         .enumerate()
         .map(|(i, name)| {
             format!(
-                "<TRACK><CHANNEL_INDEX>{n}</CHANNEL_INDEX><INTERLEAVE_INDEX>{n}</INTERLEAVE_INDEX><NAME>{}</NAME></TRACK>",
+                "<TRACK><CHANNEL_INDEX>{channel}</CHANNEL_INDEX><INTERLEAVE_INDEX>{}</INTERLEAVE_INDEX><NAME>{}</NAME></TRACK>",
+                i + 1,
                 escape(name),
-                n = i + 1
+                channel = part.channel.and(info.track_numbers.first()).map_or(i + 1, |&n| usize::from(n)),
             )
         })
         .collect();
+    // Mono files say that they belong together.
+    let file_set = part.channel.map_or_else(String::new, |i| {
+        format!(
+            "<FILE_SET><TOTAL_FILES>{}</TOTAL_FILES><FAMILY_UID>{}</FAMILY_UID><FILE_SET_INDEX>{}</FILE_SET_INDEX></FILE_SET>",
+            part.of,
+            take_reference(info),
+            i + 1
+        )
+    });
     format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -585,7 +745,7 @@ fn ixml(info: &TakeInfo) -> String {
             "<DIGITIZER_SAMPLE_RATE>{sr}</DIGITIZER_SAMPLE_RATE><TIMESTAMP_SAMPLE_RATE>{sr}</TIMESTAMP_SAMPLE_RATE>",
             "<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>{hi}</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_HI>",
             "<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>{lo}</TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO></SPEED>",
-            "<TRACK_LIST><TRACK_COUNT>{count}</TRACK_COUNT>{tracks}</TRACK_LIST></BWFXML>"
+            "<TRACK_LIST><TRACK_COUNT>{count}</TRACK_COUNT>{tracks}</TRACK_LIST>{file_set}</BWFXML>"
         ),
         project = info.project.as_ref().map_or_else(String::new, |p| format!("<PROJECT>{}</PROJECT>", escape(p))),
         scene = info.scene.as_ref().map_or_else(String::new, |s| format!("<SCENE>{}</SCENE>", escape(s))),
@@ -599,6 +759,7 @@ fn ixml(info: &TakeInfo) -> String {
         lo = lo,
         count = info.track_names.len(),
         tracks = tracks,
+        file_set = file_set,
     )
 }
 
@@ -634,7 +795,7 @@ mod tests {
     /// A recorder without a thread or a file, for tests that supply their own.
     fn bare(tx: Option<SyncSender<Msg>>, handle: Option<JoinHandle<io::Result<TakeSummary>>>) -> Recorder {
         Recorder {
-            path: "x".into(),
+            paths: vec!["x".into()],
             tx,
             handle,
             dropped: 0,
@@ -657,12 +818,19 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             format: SampleFormat::Int24,
+            files: TakeFiles::Poly,
             time_reference: time_reference(910_814.0, FrameRate::FPS_25, 48_000),
             rate: Some((FrameRate::FPS_25, false)),
             stamped_by: "LTC locked".into(),
             track_names: vec!["DJI Mic 2".into(), "DJI Mic Mini & co".into()],
+            track_numbers: vec![1, 2],
             started: Local.with_ymd_and_hms(2026, 12, 23, 10, 7, 12).unwrap(),
         }
+    }
+
+    /// The take as one file.
+    fn whole(info: TakeInfo) -> Part {
+        parts(Path::new("x"), TakeInfo { files: TakeFiles::Poly, ..info }).remove(0)
     }
 
     #[test]
@@ -670,13 +838,20 @@ mod tests {
         let dir = temp_dir("names");
         let at = info(7).started;
         assert_eq!(
-            take_path(&dir, None, 7, at).strip_prefix(&dir).unwrap(),
+            take_path(&dir, None, 7, at, None).strip_prefix(&dir).unwrap(),
             Path::new("2026-12-23/T007_20261223_100712.wav")
         );
         assert_eq!(
-            take_path(&dir, Some("12A"), 7, at).strip_prefix(&dir).unwrap(),
-            Path::new("2026-12-23/12A_T007_20261223_100712.wav")
+            take_path(&dir, Some("12A"), 7, at, Some(2)).strip_prefix(&dir).unwrap(),
+            Path::new("2026-12-23/12A_T007_20261223_100712_2.wav")
         );
+        let read = |name| parse_take_name(name).map(|n| (n.id, n.track, n.at));
+        let time = || "20261223_100712".to_string();
+        assert_eq!(read("T007_20261223_100712.wav"), Some(((None, 7), None, time())));
+        assert_eq!(read("T1_T007_20261223_100712.wav"), Some(((Some("T1".into()), 7), None, time())));
+        assert_eq!(read("T007_20261223_100712_2.wav"), Some(((None, 7), Some(2), time())));
+        assert_eq!(read("T1_T007_20261223_100712_12.wav"), Some(((Some("T1".into()), 7), Some(12), time())));
+        assert_eq!(read("notes.wav"), None);
         assert!(takes_today(&dir, at).is_empty());
         fs::create_dir_all(dir.join("2026-12-23")).unwrap();
         fs::write(dir.join("2026-12-23/T004_20261223_090000.wav"), b"").unwrap();
@@ -700,7 +875,7 @@ mod tests {
         let summary = rec.finish().unwrap();
         assert_eq!(summary.frames, 48_000);
 
-        let mut r = WaveReader::open(&summary.path).unwrap();
+        let mut r = WaveReader::open(&summary.paths[0]).unwrap();
         r.validate_broadcast_wave().unwrap();
         assert_eq!(r.frame_length().unwrap(), 48_000);
         let fmt = r.format().unwrap();
@@ -725,6 +900,52 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Two microphones, two mono files that say they belong together.
+    #[test]
+    fn every_channel_gets_its_own_mono_file() {
+        let dir = temp_dir("mono");
+        // Channels 1 and 3 of the input are recorded.
+        let take = || TakeInfo { files: TakeFiles::Mono, track_numbers: vec![1, 3], ..info(5) };
+        let mut rec = start(&dir, take()).unwrap();
+        assert_eq!(rec.names(), "T005_20261223_100712_1.wav, _3.wav");
+        rec.write(&[0.5, -0.25].repeat(480));
+        rec.silence(200);
+        rec.write(&[0.5, -0.25].repeat(20));
+        let done = rec.finish().unwrap();
+        assert_eq!((done.frames, done.paths.len()), (600, 2));
+        for (i, path) in done.paths.iter().enumerate() {
+            let mut r = WaveReader::open(path).unwrap();
+            r.validate_broadcast_wave().unwrap();
+            assert_eq!((r.format().unwrap().channel_count, r.frame_length().unwrap()), (1, 600));
+            let bext = r.broadcast_extension().unwrap().unwrap();
+            assert_eq!(bext.time_reference, 1_748_762_880);
+            assert_eq!(bext.originator_reference, format!("WT20261223100712005_{}", [1, 3][i]));
+            let mut xml = Vec::new();
+            r.read_ixml(&mut xml).unwrap();
+            let xml = String::from_utf8(xml).unwrap();
+            assert!(xml.contains("<TRACK_COUNT>1</TRACK_COUNT>") && xml.contains("<TOTAL_FILES>2</TOTAL_FILES>"));
+            assert!(xml.contains("<FAMILY_UID>WT20261223100712005</FAMILY_UID>"));
+            let track = ["1</CHANNEL_INDEX>", "3</CHANNEL_INDEX>"][i];
+            assert!(xml.contains(track) && xml.contains("<INTERLEAVE_INDEX>1<"), "{xml}");
+            assert!(xml.contains(["<NAME>DJI Mic 2<", "<NAME>DJI Mic Mini &amp; co<"][i]));
+            let mut buf = vec![0i32; 600];
+            r.audio_frame_reader().unwrap().read_frames(&mut buf).unwrap();
+            let sign = [1, -1][i];
+            assert!(buf[..480].iter().chain(&buf[580..]).all(|s| s.signum() == sign), "only its own microphone");
+            assert!(buf[480..580].iter().all(|&s| s == 0));
+        }
+        assert_eq!(takes_today(&dir, info(5).started), vec![(None, 5), (None, 5)]);
+
+        // One of the names is taken: no half take is left behind.
+        fs::remove_file(&done.paths[0]).unwrap();
+        assert!(start(&dir, take()).is_err());
+        assert!(!done.paths[0].exists() && done.paths[1].exists());
+        // One channel is one file with a plain name.
+        let one = TakeInfo { channels: 1, track_names: vec!["x".into()], track_numbers: vec![2], ..take() };
+        assert_eq!(start(&dir, one).unwrap().names(), "T005_20261223_100712.wav");
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn float_keeps_overs_and_int_clips_them() {
         for (format, channels) in [(SampleFormat::Float32, 2), (SampleFormat::Float32, 4), (SampleFormat::Int24, 4)] {
@@ -737,7 +958,7 @@ mod tests {
             for _ in 0..100 {
                 rec.write(&frame);
             }
-            let path = rec.finish().unwrap().path;
+            let path = rec.finish().unwrap().paths.remove(0);
 
             let mut r = WaveReader::open(&path).unwrap();
             r.validate_broadcast_wave().unwrap();
@@ -765,14 +986,16 @@ mod tests {
     }
 
     #[test]
-    fn more_than_two_channels_get_no_speaker_positions() {
+    fn separate_microphones_are_not_called_stereo() {
         for format in [SampleFormat::Int24, SampleFormat::Float32] {
-            let fmt = wave_fmt(&TakeInfo { format, channels: 4, ..info(1) });
-            assert_eq!(fmt.extended_format.unwrap().channel_mask, 0);
-            assert_eq!((fmt.channel_count, fmt.block_alignment), (4, 4 * format.bits() / 8));
+            for channels in [2, 4] {
+                let fmt = wave_fmt(&TakeInfo { format, channels, ..info(1) });
+                assert_eq!(fmt.extended_format.unwrap().channel_mask, 0);
+                assert_eq!((fmt.channel_count, fmt.block_alignment), (channels, channels * format.bits() / 8));
+            }
         }
-        let stereo = wave_fmt(&info(1));
-        assert_eq!((stereo.tag, stereo.channel_count), (1, 2));
+        assert!(bext(&whole(info(1))).coding_history.contains("M=dual-mono"));
+        assert_eq!(wave_fmt(&TakeInfo { channels: 1, ..info(1) }).tag, 1);
     }
 
     /// What the writer could not take is replaced by silence of the same
@@ -801,15 +1024,14 @@ mod tests {
         let path = dir.join("t.wav");
         fs::create_dir_all(&dir).unwrap();
         let take = TakeInfo { channels: 1, track_names: vec!["x".into()], ..info(1) };
-        let (frames_writer, sync_handle) = open_file(&dir, &path, &take).unwrap();
+        let files = vec![open_file(&dir, &Part { path: path.clone(), ..whole(take) }).unwrap()];
         let (tx, rx) = mpsc::sync_channel(8);
         tx.send(Msg::Block(vec![0.5; 100])).unwrap();
         tx.send(Msg::Silence(5000)).unwrap();
         tx.send(Msg::Block(vec![0.25; 10])).unwrap();
         drop(tx);
         let beat = Beat { born: Instant::now(), ms: Arc::default() };
-        let summary = write_loop(rx, frames_writer, sync_handle, 1, SampleFormat::Int24, path.clone(), &beat).unwrap();
-        assert_eq!(summary.frames, 5110);
+        assert_eq!(write_loop(rx, files, 1, SampleFormat::Int24, &beat).unwrap(), 5110);
 
         let r = WaveReader::open(&path).unwrap();
         let mut frames = r.audio_frame_reader().unwrap();
@@ -859,7 +1081,7 @@ mod tests {
         let (release, hang) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             let _ = hang.recv();
-            Ok(TakeSummary { path: "x".into(), frames: 7 })
+            Ok(TakeSummary { paths: vec!["x".into()], frames: 7 })
         });
         let mut rec = bare(None, Some(handle));
         rec.begin_stop();
@@ -872,7 +1094,7 @@ mod tests {
     fn a_card_that_opens_too_late_gets_no_file() {
         let dir = temp_dir("late");
         let rec = Recorder::start(&dir, info(4)).unwrap();
-        let path = rec.path.clone();
+        let path = rec.paths[0].clone();
         // Given up on before the thread could answer: whichever way the race
         // goes, there is no half-open recorder and no empty take.
         drop(rec.wait_open(Instant::now()));
@@ -885,7 +1107,7 @@ mod tests {
 
     #[test]
     fn the_slate_goes_into_the_ixml() {
-        let plain = ixml(&info(3));
+        let plain = ixml(&whole(info(3)));
         assert!(!plain.contains("<PROJECT>") && !plain.contains("<SCENE>"));
         assert!(plain.contains("<TAPE>20261223</TAPE><TAKE>3</TAKE>"));
         let take = TakeInfo {
@@ -894,15 +1116,15 @@ mod tests {
             tape: Some("R2".into()),
             ..info(3)
         };
-        let xml = ixml(&take);
+        let xml = ixml(&whole(take.clone()));
         assert!(xml.contains("<PROJECT>Bos &amp; Hei</PROJECT><SCENE>12A</SCENE><TAPE>R2</TAPE><TAKE>3</TAKE>"));
-        assert!(bext(&take).description.starts_with("Scene 12A take 3"));
+        assert!(bext(&whole(take)).description.starts_with("Scene 12A take 3"));
         assert_eq!(take_label(Some("12A"), 3), "12A T003");
     }
 
     #[test]
     fn clock_stamped_takes_claim_no_frame_rate() {
-        let xml = ixml(&TakeInfo { rate: None, stamped_by: "system clock".into(), ..info(1) });
+        let xml = ixml(&whole(TakeInfo { rate: None, stamped_by: "system clock".into(), ..info(1) }));
         assert!(!xml.contains("TIMECODE_RATE") && !xml.contains("25/1"));
         assert!(xml.contains("<NOTE>Timecode: system clock</NOTE>"));
         assert!(xml.contains("<TIMESTAMP_SAMPLES_SINCE_MIDNIGHT_LO>1748762880<"));
@@ -932,17 +1154,17 @@ mod tests {
             };
             assert_eq!(done.frames, blocks * 480_000);
             let mut head = [0u8; 4];
-            io::Read::read_exact(&mut File::open(&done.path).unwrap(), &mut head).unwrap();
+            io::Read::read_exact(&mut File::open(&done.paths[0]).unwrap(), &mut head).unwrap();
             assert_eq!(&head, b"RF64");
             let mut ds64 = [0u8; 44];
-            io::Read::read_exact(&mut File::open(&done.path).unwrap(), &mut ds64).unwrap();
+            io::Read::read_exact(&mut File::open(&done.paths[0]).unwrap(), &mut ds64).unwrap();
             assert_eq!(&ds64[12..16], b"ds64");
             assert_eq!(u64::from_le_bytes(ds64[36..44].try_into().unwrap()), done.frames);
-            let mut r = WaveReader::open(&done.path).unwrap();
+            let mut r = WaveReader::open(&done.paths[0]).unwrap();
             assert_eq!(r.frame_length().unwrap(), done.frames);
             assert_eq!(r.broadcast_extension().unwrap().unwrap().time_reference, 1_748_762_880);
             if cfg!(target_os = "macos") {
-                let out = std::process::Command::new("afinfo").arg(&done.path).output().unwrap();
+                let out = std::process::Command::new("afinfo").arg(&done.paths[0]).output().unwrap();
                 println!("{}", String::from_utf8_lossy(&out.stdout));
             }
             fs::remove_dir_all(&dir).unwrap();

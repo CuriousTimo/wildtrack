@@ -107,6 +107,8 @@ That is roughly 4 kB/s per browser. A binary format is not worth it.
 {"type":"ack","id":17,"ok":true}
 ```
 
+`set_dji` changes a setting of the DJI receiver or its microphones: `{"cmd":"set_dji","setting":"low-cut","value":"on","id":18}`, with `"tx":2` where each microphone has its own. `snap.dji.settings` lists what can be set, with the values and names to choose from. The `ack` says that it was sent; the new value in `snap` says that the receiver took it.
+
 A meter entry is RMS, peak, peak hold and clip. `snap` is `Snapshot` with its own field names, shortened here. `t` is the recorder's monotonic clock in ms.
 
 ### Smooth timecode

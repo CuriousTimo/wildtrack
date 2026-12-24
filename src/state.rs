@@ -148,6 +148,31 @@ pub struct DjiStatus {
     /// Receiver gain in dB, when the receiver reports it.
     pub gain_db: Option<i8>,
     pub tx: [TxStatus; 2],
+    /// What can be set on the receiver and its microphones, as it reports it.
+    pub settings: Vec<DjiSetting>,
+}
+
+/// A setting of the DJI receiver or its microphones. They live there, not in
+/// Wildtrack's settings, and stay there after unplugging.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DjiSetting {
+    pub id: &'static str,
+    /// The microphone it is for, from 1; `None` for all of them or the receiver.
+    pub tx: Option<u8>,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub value: String,
+    /// What it can be: the value, and its name for people.
+    pub choices: &'static [(&'static str, &'static str)],
+}
+
+impl DjiSetting {
+    /// "Low cut: On", "Voice tone (mic 2): Rich".
+    pub fn say(&self, value: &str) -> String {
+        let name = self.choices.iter().find(|c| c.0 == value).map_or(value, |c| c.1);
+        let mic = self.tx.map_or_else(String::new, |n| format!(" (mic {n})"));
+        format!("{}{mic}: {name}", self.label)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +295,14 @@ pub enum Command {
         scene: Option<String>,
         take: Option<u32>,
     },
+    /// Change a setting of the DJI receiver or its microphones, one of
+    /// `DjiStatus::settings`. Refused while recording.
+    SetDji {
+        setting: String,
+        value: String,
+        /// The microphone, from 1, where each has its own.
+        tx: Option<u8>,
+    },
     /// Look for audio inputs again (`Snapshot::audio_inputs`).
     ListDevices,
     /// The screen this program was started from is gone.
@@ -338,6 +371,7 @@ mod tests {
                     TxStatus { name: String::new(), battery_pct: None, link: false },
                     TxStatus { name: String::new(), battery_pct: None, link: false },
                 ],
+                settings: Vec::new(),
             },
             mic_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false, receiving: false },
             audio_in: MicInStatus { device: String::new(), sample_rate: 48_000, open: false, receiving: false },

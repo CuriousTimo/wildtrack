@@ -88,6 +88,11 @@ struct Cli {
     #[arg(long, value_enum)]
     format: Option<recorder::SampleFormat>,
 
+    /// One file with a separate track per channel, or a mono file for each
+    /// channel [default: poly].
+    #[arg(long, value_enum)]
+    files: Option<recorder::TakeFiles>,
+
     /// Receive BLE timecode from the UltraSync BLUE.
     #[arg(long)]
     ble: bool,
@@ -372,6 +377,9 @@ fn apply_cli(s: &mut settings::Settings, cli: Cli) {
     }
     if let Some(f) = cli.format {
         s.format = f;
+    }
+    if let Some(f) = cli.files {
+        s.files = f;
     }
     if cli.ble || cli.ble_device.is_some() || cli.ble_layout.is_some() {
         s.ble = true;

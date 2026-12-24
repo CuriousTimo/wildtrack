@@ -97,6 +97,7 @@ impl Demo {
                     TxStatus { name: "DJI Mic 2".into(), battery_pct: Some(82), link: true },
                     TxStatus { name: "DJI Mic Mini".into(), battery_pct: Some(64), link: true },
                 ],
+                settings: dji_settings(),
             },
             mic_in: MicInStatus { device: "Onboard in".into(), sample_rate: SAMPLE_RATE, open: true, receiving: true },
             audio_in: MicInStatus { device: "USB audio".into(), sample_rate: SAMPLE_RATE, open: true, receiving: true },
@@ -326,6 +327,7 @@ impl Demo {
                 let d = &mut self.snap.dji;
                 d.connected = !self.dji_down;
                 d.stereo = !self.dji_down;
+                d.settings = if self.dji_down { Vec::new() } else { dji_settings() };
                 // Without the receiver there is no audio input either.
                 self.snap.audio_in.open = !self.dji_down;
                 for tx in &mut d.tx {
@@ -342,6 +344,25 @@ impl Demo {
             }
         }
     }
+}
+
+/// The settings of a simulated receiver, as they come out of the box.
+fn dji_settings() -> Vec<crate::state::DjiSetting> {
+    let mut status = dji_device::DeviceStatus::disconnected("dji-mic-mini");
+    status.connected = true;
+    for (id, value) in [
+        ("noise-cancel-power", "off"),
+        ("noise-cancel", "basic"),
+        ("noise-cancel-button", "on"),
+        ("low-cut", "off"),
+        ("clip-limiter", "on"),
+        ("tx-auto-off-15m", "on"),
+        ("auto-off-15m", "on"),
+        ("mic-leds", "on"),
+    ] {
+        status.settings.insert(id.into(), value.into());
+    }
+    crate::dji::settings(&status)
 }
 
 fn set_meter(ch: &mut ChannelMeter, v: &mut Voice, rms: f32, peak: f32, clip: bool, dt: f32) {
@@ -395,6 +416,17 @@ impl Source for Demo {
                     s.scene = scene;
                 }
                 (self.snap.next_take, self.snap.take_set) = (take.unwrap_or(1), take.is_some());
+            }
+            Command::SetDji { setting, value, tx } => {
+                if running.is_some() {
+                    return Err("Stop recording first.".into());
+                }
+                let ask = crate::live::dji_ask(&self.snap.dji, &setting, value, tx)?;
+                let text = ask.setting.say(&ask.value);
+                let all = &mut self.snap.dji.settings;
+                all.iter_mut().filter(|s| **s == ask.setting).for_each(|s| s.value = ask.value.clone());
+                self.snap.push_event(Level::Info, format!("DJI {text}"));
+                return Ok(Some(text));
             }
             Command::UseLtcFps => return Err("The LTC already runs at the project frame rate.".into()),
             Command::ListDevices => {

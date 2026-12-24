@@ -24,6 +24,8 @@ pub struct TakeFile {
     pub start: Option<String>,
     pub scene: Option<String>,
     pub take: Option<u32>,
+    /// The channel, for a mono file of a take with several.
+    pub track: Option<u16>,
 }
 
 /// The takes on one destination, newest first, or why they cannot be read.
@@ -57,8 +59,9 @@ fn takes(dir: &Path) -> Result<Vec<TakeFile>, String> {
         let mut names: Vec<String> =
             entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|name| is_take_name(name)).collect();
         // Newest first, by the time in the name: scenes mixed as they were shot.
-        let when = |n: &str| n.rsplitn(3, '_').take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>();
-        names.sort_unstable_by(|a, b| (when(b), b).cmp(&(when(a), a)));
+        // The files of one take stay in the order of their tracks.
+        let key = |n: &String| recorder::parse_take_name(n).map(|t| (t.at, t.id)).unwrap_or_default();
+        names.sort_unstable_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.len().cmp(&b.len())).then_with(|| a.cmp(b)));
         for name in names {
             let path = dir.join(&day).join(&name);
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -66,8 +69,11 @@ fn takes(dir: &Path) -> Result<Vec<TakeFile>, String> {
                 continue;
             }
             let (secs, start) = header(&path);
-            let (scene, take) = recorder::parse_take_name(&name).map_or((None, None), |(s, t)| (s, Some(t)));
-            out.push(TakeFile { day: day.clone(), name, bytes: meta.len(), secs, start, scene, take });
+            let (scene, take, track) = match recorder::parse_take_name(&name) {
+                Some(n) => (n.id.0, Some(n.id.1), n.track),
+                None => (None, None, None),
+            };
+            out.push(TakeFile { day: day.clone(), name, bytes: meta.len(), secs, start, scene, take, track });
         }
     }
     Ok(out)
@@ -162,6 +168,8 @@ mod tests {
         fs::write(dir.join("2026-12-23/T001_20261223_100000.wav"), b"not a wav").unwrap();
         fs::write(dir.join("2026-12-24/12A_T002_20261224_100000.wav"), b"").unwrap();
         fs::write(dir.join("2026-12-24/T003_20261224_090000.wav"), b"").unwrap();
+        fs::write(dir.join("2026-12-23/T002_20261223_110000_1.wav"), b"").unwrap();
+        fs::write(dir.join("2026-12-23/T002_20261223_110000_2.wav"), b"").unwrap();
         fs::write(dir.join("2026-12-24/notes.txt"), b"").unwrap();
         fs::write(dir.join("other/x.wav"), b"").unwrap();
 
@@ -169,11 +177,18 @@ mod tests {
         let names: Vec<&str> = listed[0].files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
-            ["12A_T002_20261224_100000.wav", "T003_20261224_090000.wav", "T001_20261223_100000.wav"],
+            [
+                "12A_T002_20261224_100000.wav",
+                "T003_20261224_090000.wav",
+                "T002_20261223_110000_1.wav",
+                "T002_20261223_110000_2.wav",
+                "T001_20261223_100000.wav"
+            ],
             "newest first, by the time it was shot"
         );
         assert_eq!((listed[0].files[0].scene.as_deref(), listed[0].files[0].take), (Some("12A"), Some(2)));
-        assert_eq!((listed[0].files[2].bytes, listed[0].files[2].secs), (9, None));
+        assert_eq!((listed[0].files[3].take, listed[0].files[3].track), (Some(2), Some(2)));
+        assert_eq!((listed[0].files[4].bytes, listed[0].files[4].secs), (9, None));
 
         let zipped = day_entries(&dir, "2026-12-24").unwrap();
         let names: Vec<&str> = zipped.iter().map(|e| e.name.as_str()).collect();
@@ -191,7 +206,9 @@ mod tests {
         }
         assert!(list(&[dir.join("missing")])[0].error.is_some());
 
-        delete(&dir, "2026-12-23", "T001_20261223_100000.wav").unwrap();
+        for name in ["T001_20261223_100000.wav", "T002_20261223_110000_1.wav", "T002_20261223_110000_2.wav"] {
+            delete(&dir, "2026-12-23", name).unwrap();
+        }
         assert!(!dir.join("2026-12-23").exists(), "an empty day goes too");
         delete(&dir, "2026-12-24", "12A_T002_20261224_100000.wav").unwrap();
         delete(&dir, "2026-12-24", "T003_20261224_090000.wav").unwrap();

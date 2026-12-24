@@ -82,7 +82,7 @@ fn nothing_can_be_done_on_old_data() {
 fn a_take_brings_the_main_screen_back() {
     let (mut ui, now) = (Ui::new(true), Instant::now());
     assert_eq!(tap(&mut ui, &snap(), SETUP, now), Some(Command::ListDevices));
-    assert!(matches!(ui.page, Page::Menu));
+    assert!(matches!(ui.page, Page::Menu(0)));
     ui.tick(&recording(1), false, now + T0);
     assert!(matches!(ui.page, Page::Main));
     assert_eq!(tap(&mut ui, &recording(1), SETUP, now), None, "no setup during a take");
@@ -97,15 +97,35 @@ fn a_take_brings_the_main_screen_back() {
 fn settings_are_chosen_from_a_list() {
     let (mut ui, now, s) = (Ui::new(true), Instant::now(), snap());
     tap(&mut ui, &s, SETUP, now);
-    tap(&mut ui, &s, row_rect(4), now); // frame rate
+    let to_rate = |ui: &mut Ui| {
+        tap(ui, &s, SAVE, now); // more
+        tap(ui, &s, row_rect(0), now)
+    };
+    to_rate(&mut ui);
     let rates = choices(Item::Rate, &s);
     assert!(rates.len() > ROWS as usize && rates[2].current);
     tap(&mut ui, &s, SAVE, now); // more
     let Some(Command::Configure(new)) = tap(&mut ui, &s, row_rect(0), now) else { panic!("no change") };
     assert_eq!(new.fps, RATES[ROWS as usize]);
     // The current choice again changes nothing.
-    tap(&mut ui, &s, row_rect(4), now);
+    to_rate(&mut ui);
+    assert!(matches!(ui.page, Page::Pick(Item::Rate, 0)));
     assert_eq!(tap(&mut ui, &s, row_rect(2), now), None);
+}
+
+#[test]
+fn the_microphones_are_set_from_the_menu() {
+    let (mut ui, now, mut s) = (Ui::new(true), Instant::now(), snap());
+    tap(&mut ui, &s, SETUP, now);
+    tap(&mut ui, &s, row_rect(3), now);
+    assert!(matches!(ui.page, Page::Pick(Item::LowCut, 0)));
+    let on = Command::SetDji { setting: "low-cut".into(), value: "on".into(), tx: None };
+    assert_eq!(tap(&mut ui, &s, row_rect(1), now), Some(on));
+    tap(&mut ui, &s, row_rect(3), now);
+    assert_eq!(tap(&mut ui, &s, row_rect(0), now), None, "off already");
+    // Without a receiver there is nothing to set.
+    s.dji.settings.clear();
+    assert!(menu(&s).len() <= ROWS as usize && !menu(&s).contains(&Item::LowCut));
 }
 
 #[test]
@@ -150,7 +170,8 @@ fn buttons_do_not_overlap_and_stay_on_the_screen() {
     let (mut ui, s) = (Ui::new(true), snap());
     let pages = [
         Page::Main,
-        Page::Menu,
+        Page::Menu(0),
+        Page::Menu(6),
         Page::Pick(Item::Rate, 0),
         Page::Pick(Item::Rate, 6),
         Page::Slate { scene: String::new(), take: None },
@@ -267,7 +288,9 @@ fn panel_pictures() {
     show("holding", &ui, &rec, false);
     ui.press = None;
     for (name, page) in [
-        ("menu", Page::Menu),
+        ("menu", Page::Menu(0)),
+        ("menu2", Page::Menu(6)),
+        ("lowcut", Page::Pick(Item::LowCut, 0)),
         ("input", Page::Pick(Item::Record, 0)),
         ("rate", Page::Pick(Item::Rate, 0)),
         ("slate", Page::Slate { scene: "12A".into(), take: None }),

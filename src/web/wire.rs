@@ -36,6 +36,14 @@ pub struct In {
     /// With `configure`: all settings, as the page shows them.
     #[serde(default)]
     pub settings: Option<Box<Settings>>,
+    /// With `set_dji`: which setting, its new value, and the microphone
+    /// (from 1) where each has its own.
+    #[serde(default)]
+    pub setting: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub tx: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -186,6 +194,20 @@ struct Dji<'a> {
     stereo: bool,
     gain_db: Option<i8>,
     tx: Vec<Tx<'a>>,
+    settings: Vec<DjiSet<'a>>,
+}
+
+/// Something that can be set on the receiver or its microphones.
+#[derive(Serialize)]
+struct DjiSet<'a> {
+    id: &'a str,
+    /// The microphone, from 1, where each has its own.
+    tx: Option<u8>,
+    label: &'a str,
+    hint: &'a str,
+    value: &'a str,
+    /// Pairs of value and name.
+    choices: &'a [(&'a str, &'a str)],
 }
 
 #[derive(Serialize)]
@@ -310,6 +332,19 @@ pub fn state(s: &Snapshot, epoch: Instant, now: Instant, stalled: bool) -> State
             stereo: s.dji.stereo,
             gain_db: s.dji.gain_db,
             tx: s.dji.tx.iter().map(|t| Tx { name: &t.name, battery_pct: t.battery_pct, link: t.link }).collect(),
+            settings: s
+                .dji
+                .settings
+                .iter()
+                .map(|x| DjiSet {
+                    id: x.id,
+                    tx: x.tx,
+                    label: x.label,
+                    hint: x.hint,
+                    value: &x.value,
+                    choices: x.choices,
+                })
+                .collect(),
         },
         mic_in: input(&s.mic_in),
         audio_in: input(&s.audio_in),
@@ -473,6 +508,8 @@ mod tests {
         assert!(v["extra"]["tc"]["ltc"]["frames"].as_f64().unwrap() >= 0.0);
         assert_eq!(v["extra"]["tc"]["ltc"]["drop"], false);
         assert!(v["extra"]["take_end"].is_null());
+        assert_eq!(v["snap"]["dji"]["settings"][3]["id"], "low-cut");
+        assert_eq!(v["snap"]["dji"]["settings"][3]["choices"][1], serde_json::json!(["on", "On"]));
         // No message may carry what JSON cannot: a level of minus infinity.
         let mut silent = snap.clone();
         silent.channels[0].rms_db = f32::NEG_INFINITY;

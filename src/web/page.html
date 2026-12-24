@@ -321,6 +321,10 @@ dialog.dlg::backdrop{background:rgba(0,0,0,.6)}
         <label>LTC channel<input id="fLtcCh" type="number" min="1" max="64" placeholder="1"><small>Of the LTC input.</small></label>
         <label>Buffer<input id="fBuf" type="number" min="16" max="8192" placeholder="the default"><small>Frames, e.g. 128.</small></label>
       </fieldset>
+      <fieldset id="djiBox" hidden><legend>DJI microphones</legend>
+        <p class="hint">These work at once, without Apply, and stay on the receiver and the microphones.</p>
+        <div id="djiSet"></div>
+      </fieldset>
       <fieldset><legend>Audio outputs</legend>
         <div class="ports" id="pOut"></div>
       </fieldset>
@@ -332,6 +336,7 @@ dialog.dlg::backdrop{background:rgba(0,0,0,.6)}
       <fieldset><legend>Recording</legend>
         <label>Folders<textarea id="fDirs" spellcheck="false"></textarea><small>One per line, on a removable drive (/media/…). Every take goes to each.</small></label>
         <label>Format<select id="fFmt"><option value="int24">24-bit</option><option value="float32">32-bit float</option></select></label>
+        <label>Files<select id="fFiles"><option value="poly">One file, a mono track per channel</option><option value="mono">A mono file per channel</option></select></label>
         <label>Project<input id="fProj" placeholder="none" maxlength="64"><small>In every take's iXML.</small></label>
         <label>Tape<input id="fTape" placeholder="the date" maxlength="64"><small>Tape or roll, in every take's iXML.</small></label>
       </fieldset>
@@ -450,6 +455,10 @@ function onMessage(m) {
   } else if (m.type === "ack" && waiting && m.id === waiting.id) {
     if (!m.ok && waiting.cmd === "configure" && $("set").open) { text("setErr", m.error); waiting = null; }
     else if (!m.ok && waiting.cmd === "set_slate" && $("slate").open) { text("slateErr", m.error); waiting = null; }
+    else if (waiting.cmd === "set_dji") {
+      if (!m.ok) { djiWant = {}; if ($("set").open) text("setErr", m.error); else note = { t: "Not done", d: m.error }; }
+      waiting = null;
+    }
     else if (waiting.cmd === "set_slate") { waiting = null; $("slate").close(); note = { t: m.at || "Next take set", d: "" }; }
     else if (!m.ok) { note = { t: "Not done", d: m.error }; waiting = null; }
     else if (waiting.cmd === "mark") { lastMark = m.at; waiting = null; $("say").textContent = `Marked at ${m.at}`; }
@@ -782,23 +791,49 @@ function fillSettings() {
   $("fFps").value = c.fps;
   $("fCh").value = (c.channels || []).join(",");
   $("fLtcCh").value = c.ltc_channel || ""; $("fBuf").value = c.buffer || "";
+  portLabels = { inputs: { ...(c.labels && c.labels.inputs) }, outputs: { ...(c.labels && c.labels.outputs) } };
   ports(true);
   $("fBle").checked = c.ble; $("fBleDev").value = c.ble_device || ""; $("fBleLay").value = c.ble_layout || "";
-  $("fDirs").value = c.rec_dirs.join("\n"); $("fFmt").value = c.format; $("fProj").value = c.project || ""; $("fTape").value = c.tape || "";
+  $("fDirs").value = c.rec_dirs.join("\n"); $("fFmt").value = c.format; $("fFiles").value = c.files; $("fProj").value = c.project || ""; $("fTape").value = c.tape || "";
   text("setErr", ""); lists(); lockSettings();
 }
 function lists() {
-  html("lBle", opts(S.ble_seen)); ports(false);
+  html("lBle", opts(S.ble_seen)); ports(false); djiSettings();
 }
-/* The ports: those found, plus those the settings name that are not there now.
+/* The DJI receiver's own settings. A new value counts once the receiver
+   reports it; until then the choice made is shown, for a few seconds. */
+let djiWant = {};
+const djiKey = x => x.id + (x.tx || "");
+function djiSettings() {
+  const list = S.dji.connected ? S.dji.settings : [], n = performance.now();
+  for (const x of list) { const w = djiWant[djiKey(x)]; if (w && (w.value === x.value || n > w.until)) delete djiWant[djiKey(x)]; }
+  const off = stale() || waiting || S.recording || S.rec_waiting ? " disabled" : "";
+  $("djiBox").hidden = !list.length;
+  html("djiSet", list.map((x, i) => {
+    const w = djiWant[djiKey(x)], now = w ? w.value : x.value;
+    return `<label>${esc(x.label)}${x.tx ? `, mic ${x.tx}` : ""}<select data-i="${i}" data-k="${esc(djiKey(x))}"${off}>`
+      + x.choices.map(([v, t]) => `<option value="${esc(v)}"${v === now ? " selected" : ""}>${esc(t)}</option>`).join("")
+      + `</select>${x.hint ? `<small>${esc(x.hint)}</small>` : ""}</label>`;
+  }).join(""));
+}
+$("djiSet").addEventListener("change", e => {
+  const x = S.dji.settings.find(x => djiKey(x) === e.target.dataset.k);
+  if (!x || stale() || waiting) { delete cache.djiSet; djiSettings(); return; }
+  text("setErr", "");
+  djiWant[djiKey(x)] = { value: e.target.value, until: performance.now() + 5000 };
+  command("set_dji", { setting: x.id, value: e.target.value, tx: x.tx });
+});
+/* The ports: those found, plus the ones in use that are not there now. Others
+   that are gone are not shown, but keep their description (portLabels).
    Rebuilt only when that list changes, keeping what is being typed. */
-let portKey = "";
+let portKey = "", portLabels = { inputs: {}, outputs: {} };
 function ports(fromSettings) {
-  const c = S.settings, lab = c.labels || {}, cur = fromSettings ? null : readPorts();
-  const inL = cur ? cur.labels.inputs : { ...(lab.inputs || {}) }, outL = cur ? cur.labels.outputs : { ...(lab.outputs || {}) };
+  const c = S.settings, cur = fromSettings ? null : readPorts();
+  if (cur) portLabels = cur.labels;
+  const inL = portLabels.inputs, outL = portLabels.outputs;
   const uniq = a => [...new Set(a.filter(Boolean))];
-  const ins = uniq([...S.audio_inputs, ...Object.keys(inL), c.audio_device, c.ltc_device]);
-  const outs = uniq([...S.audio_outputs, ...Object.keys(outL)]);
+  const ins = uniq([...S.audio_inputs, c.audio_device, c.ltc_device, cur && cur.rec, cur && cur.ltc]);
+  const outs = uniq(S.audio_outputs);
   const key = JSON.stringify([ins, outs]);
   if (!fromSettings && key === portKey) return;
   portKey = key;
@@ -810,7 +845,7 @@ function ports(fromSettings) {
     + `<label><input type="radio" name="pRec" value="${esc(n)}"${n === rec ? " checked" : ""}>Record</label>`
     + `<label><input type="checkbox" class="pLtc"${n === ltc ? " checked" : ""}>LTC</label></div>`;
   $("pIn").innerHTML = row("", "<b>Default</b>") + ins.map(n => row(n, `<b>${esc(n)}</b>${gone(n)}`)).join("");
-  $("pOut").innerHTML = outs.length ? outs.map(n => `<div class="port out" data-n="${esc(n)}"><div class="pn"><b>${esc(n)}</b>${S.audio_outputs.includes(n) ? "" : " <small>(not connected)</small>"}</div>`
+  $("pOut").innerHTML = outs.length ? outs.map(n => `<div class="port out" data-n="${esc(n)}"><div class="pn"><b>${esc(n)}</b></div>`
     + `<input class="pd" placeholder="Description" value="${esc(outL[n] || "")}" aria-label="Description of ${esc(n)}"></div>`).join("")
     : `<span class="none">None found.</span>`;
   $("pIn").querySelectorAll(".pLtc").forEach(b => b.addEventListener("change", () => {
@@ -818,9 +853,9 @@ function ports(fromSettings) {
   }));
 }
 function readPorts() {
-  const labels = { inputs: {}, outputs: {} };
+  const labels = { inputs: { ...portLabels.inputs }, outputs: { ...portLabels.outputs } };
   for (const [box, map] of [["pIn", labels.inputs], ["pOut", labels.outputs]])
-    $(box).querySelectorAll(".port").forEach(r => { const d = r.querySelector(".pd"); if (d && d.value.trim()) map[r.dataset.n] = d.value.trim(); });
+    $(box).querySelectorAll(".port").forEach(r => { const d = r.querySelector(".pd"); if (!d) return; if (d.value.trim()) map[r.dataset.n] = d.value.trim(); else delete map[r.dataset.n]; });
   const r = $("pIn").querySelector("input[name=pRec]:checked"), l = $("pIn").querySelector(".pLtc:checked");
   return { rec: r ? r.value : "", ltc: l ? l.closest(".port").dataset.n : null, labels };
 }
@@ -838,7 +873,7 @@ function readSettings() {
     ltc_channel: p.ltc === null ? null : num("fLtcCh") || 1, labels: p.labels,
     buffer: num("fBuf"), channels: chans, rec_dirs: $("fDirs").value.split("\n").map(x => x.trim()).filter(Boolean),
     scene: S.settings.scene || null, project: opt("fProj"), tape: opt("fTape"),
-    format: $("fFmt").value, ble: $("fBle").checked, ble_device: opt("fBleDev"), ble_layout: opt("fBleLay"),
+    format: $("fFmt").value, files: $("fFiles").value, ble: $("fBle").checked, ble_device: opt("fBleDev"), ble_layout: opt("fBleLay"),
   };
 }
 $("openSet").addEventListener("click", () => {
@@ -859,23 +894,25 @@ $("setForm").addEventListener("submit", e => {
 /* ---------- files: list, download, delete ---------- */
 const size = b => b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " kB";
 const fileUrl = (i, f) => `/files/${i}/${encodeURIComponent(f.day)}/${encodeURIComponent(f.name)}`;
-const fileLabel = f => f.take == null ? f.name : (f.scene ? f.scene + " " : "") + "T" + pad(f.take, 3);
+const fileLabel = f => f.take == null ? f.name : (f.scene ? f.scene + " " : "") + "T" + pad(f.take, 3) + (f.track ? `, channel ${f.track}` : "");
+/* The mono files of a take count as one. */
+const takesIn = list => { const n = new Set(list.map(f => f.track ? f.day + f.name.replace(/_\d+\.wav$/, "") : f.day + f.name)).size; return `${n} take${n === 1 ? "" : "s"}`; };
 async function loadFiles() {
   text("filesWhy", "Loading\u2026"); text("filesSum", "");
   let r;
   try { r = await fetch("/files", { cache: "no-store" }); } catch { text("filesWhy", "No connection to the recorder."); return; }
   if (!r.ok) { text("filesWhy", r.status === 401 ? "Signed out: reload the page." : await r.text()); $("filesList").innerHTML = ""; return; }
   const { dests } = await r.json();
-  let h = "", n = 0, bytes = 0;
+  let h = "", n = [], bytes = 0;
   dests.forEach((d, i) => {
-    const total = d.files.reduce((a, f) => a + f.bytes, 0); n += d.files.length; bytes += total;
-    h += `<h3>${esc(d.dir)} <small>${d.error ? esc(d.error) : `${d.files.length} takes, ${size(total)}`}</small></h3>`;
+    const total = d.files.reduce((a, f) => a + f.bytes, 0); n = n.concat(d.files.map(f => ({ ...f, day: i + f.day }))); bytes += total;
+    h += `<h3>${esc(d.dir)} <small>${d.error ? esc(d.error) : `${takesIn(d.files)}, ${size(total)}`}</small></h3>`;
     let day = "";
     for (const f of d.files) {
       if (f.day !== day) {
         day = f.day;
         const ofDay = d.files.filter(x => x.day === day);
-        h += `<div class="day"><span>${esc(day)} <small>${ofDay.length} takes, ${size(ofDay.reduce((a, x) => a + x.bytes, 0))}</small></span>`
+        h += `<div class="day"><span>${esc(day)} <small>${takesIn(ofDay)}, ${size(ofDay.reduce((a, x) => a + x.bytes, 0))}</small></span>`
           + `<a class="fbtn" href="/zip/${i}/${encodeURIComponent(day)}" download="wildtrack-${esc(day)}.zip">Download day (zip)</a></div>`;
       }
       const meta = [f.start && "starts " + f.start, f.secs != null ? hms(f.secs) : "length unknown", size(f.bytes)].filter(Boolean).join(" \u00b7 ");
@@ -886,7 +923,7 @@ async function loadFiles() {
     if (!d.error && !d.files.length) h += `<p class="none">No takes yet.</p>`;
   });
   $("filesList").innerHTML = h || `<p class="none">No recording destination set.</p>`;
-  text("filesSum", `${n} takes, ${size(bytes)}`); text("filesWhy", "");
+  text("filesSum", `${takesIn(n)}, ${size(bytes)}`); text("filesWhy", "");
 }
 $("openFiles").addEventListener("click", () => { $("files").showModal(); loadFiles(); });
 $("filesReload").addEventListener("click", loadFiles);

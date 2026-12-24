@@ -172,6 +172,7 @@ fn handle(core: &mut impl Source, request: Request) {
         Command::Configure(_) => "Settings".to_string(),
         Command::UseLtcFps => "Use the LTC frame rate".to_string(),
         Command::SetSlate { .. } => "Scene and take".to_string(),
+        Command::SetDji { .. } => "Microphone setting".to_string(),
         other => format!("{other:?}"),
     };
     // Looking for devices changes nothing: not worth an event.

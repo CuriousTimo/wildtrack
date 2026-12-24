@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 use crate::engine::Remote;
 use crate::recorder::take_label;
 use crate::settings::{self, ProjectRate, RATES, Settings};
-use crate::state::{Command, DestState, EndWhy, Level, Reply, Snapshot, TcLock};
+use crate::state::{Command, DestState, DjiSetting, EndWhy, Level, Reply, Snapshot, TcLock};
 use gfx::{Canvas, Color, Rect};
 
 const W: i32 = 480;
@@ -391,16 +391,41 @@ enum Item {
     Slate,
     Record,
     Ltc,
+    LowCut,
+    NoiseCancel,
     Ble,
     Rate,
     Touch,
 }
 
-const MENU: [Item; 6] = [Item::Slate, Item::Record, Item::Ltc, Item::Ble, Item::Rate, Item::Touch];
+impl Item {
+    /// The setting of the DJI receiver it stands for.
+    fn dji(self) -> Option<&'static str> {
+        match self {
+            Item::LowCut => Some("low-cut"),
+            Item::NoiseCancel => Some("noise-cancel-power"),
+            _ => None,
+        }
+    }
+}
+
+const MENU: [Item; 8] =
+    [Item::Slate, Item::Record, Item::Ltc, Item::LowCut, Item::NoiseCancel, Item::Ble, Item::Rate, Item::Touch];
+
+/// The menu now: without what the microphones do not offer.
+fn menu(s: &Snapshot) -> Vec<Item> {
+    MENU.into_iter().filter(|i| i.dji().is_none() || dji_setting(*i, s).is_some()).collect()
+}
+
+fn dji_setting(item: Item, s: &Snapshot) -> Option<&DjiSetting> {
+    let id = item.dji()?;
+    s.dji.settings.iter().find(|x| x.id == id)
+}
 
 enum Page {
     Main,
-    Menu,
+    /// From the n-th row.
+    Menu(usize),
     /// The choices of one setting, from the n-th screenful.
     Pick(Item, usize),
     /// `take: None` numbers it by itself.
@@ -420,6 +445,7 @@ enum Button {
     Alert,
     Back,
     Save,
+    Item(Item),
     Row(usize),
     More,
     Key(char),
@@ -518,9 +544,14 @@ impl Ui {
                 }
                 out.push((ALERT, Button::Alert));
             }
-            Page::Menu => {
+            Page::Menu(from) => {
                 out.push((BACK, Button::Back));
-                out.extend((0..MENU.len()).map(|i| (row_rect(i), Button::Row(i))));
+                let all = menu(s);
+                let shown = all.iter().skip(*from).take(ROWS as usize).enumerate();
+                out.extend(shown.map(|(i, item)| (row_rect(i), Button::Item(*item))));
+                if all.len() > ROWS as usize {
+                    out.push((SAVE, Button::More));
+                }
             }
             Page::Pick(item, from) => {
                 out.push((BACK, Button::Back));
@@ -591,7 +622,7 @@ impl Ui {
         match (on, &mut self.page) {
             (Button::Mark, _) if !stale => return Some(Command::Mark),
             (Button::Setup, _) => {
-                self.page = Page::Menu;
+                self.page = Page::Menu(0);
                 return Some(Command::ListDevices);
             }
             (Button::Alert, _) => {
@@ -607,11 +638,11 @@ impl Ui {
                     None => self.alert = (self.alert + 1) % alerts.len(),
                 }
             }
-            (Button::Back, Page::Menu) => self.page = Page::Main,
-            (Button::Back, _) => self.page = Page::Menu,
-            (Button::Row(i), Page::Menu) => {
+            (Button::Back, Page::Menu(_)) => self.page = Page::Main,
+            (Button::Back, _) => self.page = Page::Menu(0),
+            (Button::Item(item), Page::Menu(_)) => {
                 let settings = s.settings.as_ref()?;
-                self.page = match MENU[i] {
+                self.page = match item {
                     Item::Touch => Page::Calibrate(Vec::new()),
                     Item::Slate => Page::Slate {
                         scene: settings.scene.clone().unwrap_or_default(),
@@ -622,8 +653,14 @@ impl Ui {
             }
             (Button::Row(i), Page::Pick(item, from)) => {
                 let (item, i) = (*item, *from + i);
+                if let Some(setting) = dji_setting(item, s) {
+                    let value = setting.choices.get(i)?.0;
+                    self.page = Page::Menu(0);
+                    let set = Command::SetDji { setting: setting.id.into(), value: value.into(), tx: None };
+                    return (setting.value != value).then_some(set);
+                }
                 let new = choose(item, i, s)?;
-                self.page = Page::Menu;
+                self.page = Page::Menu(0);
                 if Some(&new) != s.settings.as_ref() {
                     return Some(Command::Configure(Box::new(new)));
                 }
@@ -631,6 +668,10 @@ impl Ui {
             (Button::More, Page::Pick(item, from)) => {
                 let next = *from + ROWS as usize;
                 *from = if next < choices(*item, s).len() { next } else { 0 };
+            }
+            (Button::More, Page::Menu(from)) => {
+                let next = *from + ROWS as usize;
+                *from = if next < menu(s).len() { next } else { 0 };
             }
             (Button::Key(c), Page::Slate { scene, take }) => {
                 match c {
@@ -705,10 +746,11 @@ impl Ui {
         c.clear(BG);
         match &self.page {
             Page::Main => self.draw_main(c, s, stale, now),
-            Page::Menu => {
-                self.head(c, "Back", "Setup", "");
-                for (i, item) in MENU.iter().enumerate() {
-                    self.row(c, i, &menu_row(*item, s));
+            Page::Menu(from) => {
+                let all = menu(s);
+                self.head(c, "Back", "Setup", if all.len() > ROWS as usize { "More" } else { "" });
+                for (i, item) in all.iter().skip(*from).take(ROWS as usize).enumerate() {
+                    self.row(c, i, Button::Item(*item), &menu_row(*item, s));
                 }
             }
             Page::Pick(item, from) => {
@@ -716,7 +758,7 @@ impl Ui {
                 let more = if all.len() > ROWS as usize { "More" } else { "" };
                 self.head(c, "Back", item_name(*item), more);
                 for (i, row) in all.iter().skip(*from).take(ROWS as usize).enumerate() {
-                    self.row(c, i, row);
+                    self.row(c, i, Button::Row(i), row);
                 }
             }
             Page::Slate { scene, take } => self.draw_slate(c, s, scene, *take),
@@ -755,14 +797,14 @@ impl Ui {
         self.button(c, BACK, Button::Back, 16, left);
         c.text_mid(Rect::new(108, 6, 264, 38), 18, true, INK, title);
         if !right.is_empty() {
-            let b = if matches!(self.page, Page::Pick(..)) { Button::More } else { Button::Save };
+            let b = if matches!(self.page, Page::Pick(..) | Page::Menu(_)) { Button::More } else { Button::Save };
             self.button(c, SAVE, b, 16, right);
         }
     }
 
-    fn row(&self, c: &mut Canvas, i: usize, row: &Row) {
+    fn row(&self, c: &mut Canvas, i: usize, button: Button, row: &Row) {
         let r = row_rect(i);
-        let on = self.pressed(Button::Row(i));
+        let on = self.pressed(button);
         c.fill(r, if on { INK } else { TRACK });
         let (ink, soft) = if on { (BG, BG) } else { (INK, MID) };
         let base = r.y + r.h / 2 + 6;
@@ -1046,6 +1088,8 @@ fn item_name(item: Item) -> &'static str {
         Item::Slate => "Scene and take",
         Item::Record => "Record from",
         Item::Ltc => "LTC from",
+        Item::LowCut => "Low cut (mics)",
+        Item::NoiseCancel => "Noise cancelling",
         Item::Ble => "BLE timecode",
         Item::Rate => "Frame rate",
         Item::Touch => "Calibrate touch",
@@ -1100,6 +1144,9 @@ fn choices(item: Item, s: &Snapshot) -> Vec<Row> {
             .iter()
             .map(|r| plain(&ProjectRate::parse(r).map_or(r.to_string(), ProjectRate::label), set.fps == *r))
             .collect(),
+        Item::LowCut | Item::NoiseCancel => dji_setting(item, s)
+            .map(|x| x.choices.iter().map(|c| plain(c.1, c.0 == x.value)).collect())
+            .unwrap_or_default(),
         Item::Slate | Item::Touch => Vec::new(),
     }
 }
@@ -1131,7 +1178,7 @@ fn choose(item: Item, i: usize, s: &Snapshot) -> Option<Settings> {
         },
         Item::Ble => set.ble = i == 1,
         Item::Rate => set.fps = RATES.get(i)?.to_string(),
-        Item::Slate | Item::Touch => return None,
+        Item::LowCut | Item::NoiseCancel | Item::Slate | Item::Touch => return None,
     }
     Some(set.tidy())
 }

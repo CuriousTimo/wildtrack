@@ -79,6 +79,9 @@ overlay_source() {
 				pinctrl-0 = <&wt_lcd_pins>;
 				spi-max-frequency = <16000000>;
 				rotate = <$1>;
+				/* the driver sets register 0x36 again, without this
+				   with red and blue swapped */
+				bgr;
 				fps = <30>;
 				buswidth = <8>;
 				regwidth = <16>;

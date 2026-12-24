@@ -177,6 +177,8 @@ pub fn dji(watch: bool) -> Result<bool, Box<dyn Error>> {
                 DjiEvent::StereoFailed { id, error } => {
                     println!("FAILED   {id}: stereo not applied: {error}")
                 }
+                DjiEvent::Set(what) => println!("SET      {what}"),
+                DjiEvent::NotSet { what, error } => println!("FAILED   {what}: {error}"),
                 DjiEvent::PermissionDenied => print_udev_help(),
             }
         }
